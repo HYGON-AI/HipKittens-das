@@ -1,0 +1,17 @@
+# 上游来源与适配范围
+
+本工程选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens/tree/aa66af163255c742201f6c2b1dfc81b6cb9b09eb) 提交 `aa66af163255c742201f6c2b1dfc81b6cb9b09eb` 的接口和算子示例，沿用 [MIT 许可](../LICENSE)。下表上游路径相对该提交，`origin/cdna3@5cba0d2f` 仅作为示例和单测结构参考。构建及运行均不需要上游工作树。
+
+| 上游参考 | 本工程实现 | 适配范围 |
+| --- | --- | --- |
+| `include/kittens.cuh`、`include/cdna3/includes.cuh`、`kernels/common.mk` | [入口](../include/kittens.cuh)、[构建配置](../make/hcu.mk) | 显式选择 gfx936 或 gfx938，分离纯 HIP 目标和 Python 扩展，检查宏与设备编译目标 |
+| `include/cdna3/common/` | [BF16 类型及转换](../include/hcu/common/base_types.cuh)、[gfx936](../include/hcu/arch/gfx936/intrinsics.cuh)、[gfx938](../include/hcu/arch/gfx938/intrinsics.cuh) | wave64，BF16 标量和成对转换，按目标选择 MMAC 与舍入实现 |
+| `include/cdna3/types/` | [动态全局视图](../include/hcu/types/global/gl.cuh)、[寄存器 tile](../include/hcu/types/register/rt.cuh)、[共享 tile](../include/hcu/types/shared/st.cuh) | 保留坐标、行列布局与分块，64×32 和 32×32 的共享 tile 采用 XOR 地址映射 |
+| `include/cdna3/ops/warp/register/tile/` | [矩阵乘累加](../include/hcu/ops/warp/register/tile/mma.cuh)、[清零](../include/hcu/ops/warp/register/tile/maps.cuh) | 公开 `mma_ABt` 保持 FP32 列布局，支持原位或分离累加 |
+| `include/cdna3/ops/warp/shared/tile/`、`include/cdna3/ops/{warp,group}/memory/tile/` | [协作加载](../include/hcu/ops/group/memory/tile/global_to_shared.cuh)、[共享块读取](../include/hcu/ops/warp/memory/tile/shared_to_register.cuh)、[寄存器读写](../include/hcu/ops/warp/memory/tile/global_to_register.cuh) | 普通指针访存，支持 4 wave 协作、整块及子块读取，按各输入对齐情况选择向量或标量搬运 |
+| `analysis/bf16_gemm/mi325x/kernel_1024.cpp`、`kernels/cdna4/gemm/bf16fp32/` | [GEMM 入口](../kernels/hcu/gemm/bf16fp32/kernel.cuh)、[大块](../kernels/hcu/gemm/bf16fp32/block.cuh)、[尾块](../kernels/hcu/gemm/bf16fp32/masked.cuh) | 保留三参数调用和上游 7 组数值测试。64²、128² 整块用双缓冲，按目标选择网格分组。任一维有尾块时整次调用采用单缓冲掩码路径 |
+| `include/pyutils/pyutils.cuh`、`kernels/cdna4/epilogue_fusion/` | [张量与设备检查](../include/pyutils/pyutils.cuh)、[绑定](../kernels/hcu/gemm/bf16fp32/binding.cpp) | 检查 dtype、形状、连续性、同卡与输出重叠，使用当前 stream 并恢复调用方设备 |
+
+gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 在整个 K 循环保持原生布局，写回前转换一次。gfx938 使用带 `lit lts` 修饰符的 MMAC，直接按列布局累加。两种架构共用尾块边界判断、正零填充和受保护写回。
+
+当前范围限于 BF16 输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp) 和[尾块测试](../kernels/hcu/gemm/bf16fp32/test_tails.py) 验证。

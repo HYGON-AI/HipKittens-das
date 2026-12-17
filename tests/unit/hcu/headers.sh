@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+set -euo pipefail
+out=$1; shift
+arch=${HCU_ARCH:?}
+if [[ $arch == gfx936 ]]; then other=gfx938; else other=gfx936; fi
+for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch/$other/*" | sort); do
+    echo "#include \"${file#include/}\"" > "$out/one.cpp"
+    "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
+    echo "PASS $file"
+done
+tags=(BAD_TYPE BAD_LAYOUT BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
+if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA); fi
+for tag in "${tags[@]}"; do
+    if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
+        echo "unexpected success $tag"; exit 1
+    fi
+    case "$tag" in
+        BAD_NATIVE_STORE) expected="Convert native MMAC layout" ;;
+        BAD_NATIVE_MMA) expected="no matching function for call to 'mma_ABt'" ;;
+        BAD_ST_SHAPE)
+            # Clang may print the alias parameters R/C instead of Rows/Cols.
+            grep -Eq "deduced conflicting values for parameter '(R|Rows)' .*32.*64" "$out/$tag.log"
+            grep -Eq "deduced conflicting values for parameter '(C|Cols)' .*32.*16" "$out/$tag.log"
+            expected="no matching function for call to 'load'" ;;
+        BAD_GROUP_COORD) expected='Coordinate must be in elements or match the shared tile' ;;
+        BAD_*_COORD) expected='Coordinate must be in elements or match the register tile' ;;
+        *) expected='Supported fragments' ;;
+    esac
+    grep -q "$expected" "$out/$tag.log"
+    echo "PASS reject $tag"
+done
+for target in gfx928 gfx942 gfx946; do
+    # This isolated dry run doesn't inherit the parent's jobserver descriptors.
+    if MAKEFLAGS= make -n HCU_ARCH="$target" unit >"$out/$target.log" 2>&1; then exit 1; fi
+    grep -q 'not enabled' "$out/$target.log"
+    echo "PASS reject $target"
+done
+for tag in BOTH MISSING MISMATCH; do
+    args=(-U"KITTENS_${arch^^}")
+    expected="Select exactly one HCU architecture"
+    case $tag in
+        BOTH) args=(-D"KITTENS_${other^^}") ;;
+        MISMATCH) args+=(-D"KITTENS_${other^^}"); expected="HipKittens-das requires $other" ;;
+    esac
+    if "$HIPCXX" "$@" "${args[@]}" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then exit 1; fi
+    grep -Fq "$expected" "$out/$tag.log"
+    echo "PASS reject $tag"
+done
+if grep -E '/HipKittens/|pybind11|/torch/' "$out/headers.o.d"; then exit 1; fi
+echo "PASS check core dependencies"

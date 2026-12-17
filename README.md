@@ -1,0 +1,62 @@
+# HipKittens-das
+
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并写回 BF16。支持任意合法正维度，无需调用方补齐尾块。
+
+| 目标 | 设备 | 累加与转换 |
+| --- | --- | --- |
+| `gfx936` | BW1000 | 基础 MMAC，整个 K 循环使用原生累加布局，写回前跨 lane 转为 `col_l`，软件 BF16 舍入 |
+| `gfx938` | BW1100 | MMAC 使用 `lit lts`，直接按 `col_l` 累加，硬件标量 BF16 转换 |
+
+## 构建与测试
+
+在 Linux DTK 环境的仓库根目录执行。需要 Bash、GNU Make 及支持目标架构和 HCU MMAC 的 HIP 编译器。默认使用 `/opt/dtk/bin/hipcc`，可以通过 `DTK_ROOT` 或 `HIPCXX` 覆盖。Python 扩展另需 Python 开发头、pybind11 和运行时可用的海光版 PyTorch。核心头文件及独立 C++ 程序不依赖 PyTorch、BLAS 或上游源码。
+
+先选择匹配的空闲设备，按目标设置一个架构。产物分别写入 `build/gfx936/` 和 `build/gfx938/`。切换架构时同步更新 `PYTHONPATH`，切换工具链后用 `make -B` 强制重编。
+
+```bash
+export HCU_ARCH=gfx936
+# BW1100 改用 export HCU_ARCH=gfx938
+export PYTHONPATH="$PWD/build/$HCU_ARCH"
+
+make -j4 check
+python3 kernels/hcu/gemm/bf16fp32/test_tails.py
+```
+
+- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。只有一张可见卡时跳过跨卡用例。
+- [尾块测试](kernels/hcu/gemm/bf16fp32/test_tails.py) 单独运行，验证小整数、随机 BF16、不同存储偏移、非默认 stream、NaN 守卫与重复写回。
+- `make upstream` 单独运行上游 7 组数值回归。原始 `allclose(rtol=1e-2)` 对近零值敏感，另列 `atol=0.01` 诊断。原始判据失败时命令返回非零。
+- `bash tests/validate.sh` 强制重编并记录环境、反汇编、依赖及项目必测结果，再运行上游回归。日志写入 `build/$HCU_ARCH/`，重新运行前请备份需要保留的旧日志。
+
+只构建 Python 扩展可用 `make python`。仅验证 C++ 接口和算子时可执行下列命令。
+
+```bash
+make -j4 headers unit standalone
+"build/$HCU_ARCH/wave"
+"build/$HCU_ARCH/gemm"
+```
+
+## Python 调用
+
+```python
+import torch
+import tk_kernel
+
+torch.manual_seed(0)
+a = torch.randn(65, 35, dtype=torch.bfloat16, device="cuda")
+b = torch.randn(35, 63, dtype=a.dtype, device=a.device)
+bt = b.T.contiguous()
+c = torch.empty(65, 63, dtype=a.dtype, device=a.device)
+tk_kernel.dispatch_micro(a, bt, c)
+torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
+                           atol=1e-3, rtol=1e-2)
+```
+
+三个参数均为同卡、连续、二维 BF16 张量，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
+
+## C++ 接口与派发
+
+通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。`mma_ABt(D,A,Bt,C0)` 接受行布局 BF16 输入和列布局 FP32 累加器，允许非零初值、原位或分离累加。寄存器 tile 的行列维度须为 16 的正倍数。
+
+[GEMM 入口](kernels/hcu/gemm/bf16fp32/kernel.cuh) 对 M、N 为 64 的倍数且 K 为 32 的倍数的输入选择 64×64×32 或 [128×128×32 大块](kernels/hcu/gemm/bf16fp32/block.cuh)。两种架构分别按网格、对齐及归约规模选择适用路径。整块采用双缓冲和 LDS XOR 映射，A、Bt 独立选择 16 B 向量搬运或标量回退。其余合法输入进入统一的[受保护尾块内核](kernels/hcu/gemm/bf16fp32/masked.cuh)，无效输入补正零，仅写回有效元素。
+
+[上游来源与适配范围](docs/upstream.md) · [MIT 许可](LICENSE)

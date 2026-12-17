@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+#pragma once
+#include "kittens.cuh"
+
+namespace hk_gemm {
+using namespace kittens;
+using matrix = gl<bf16,-1,-1,-1,-1>;
+
+namespace detail {
+using panel = st_bf<64,32>;
+using team = group<4>;
+
+// Each four-wave team fills one 64x32 panel at a time. A four-wave
+// block fills two panels for a long operand. With eight waves, team 1
+// participates only for a long operand. All waves reach both barriers.
+template<int Rows, int Waves, bool Vector>
+struct operand {
+    static constexpr int panels = Rows/64;
+    static constexpr int teams = Waves/4;
+    static constexpr int batches = (panels+teams-1)/teams;
+    team::transfer<64,32,Vector> data[batches];
+
+    __device__ void prefetch(matrix src, int block, int col) {
+        const int id = threadIdx.x / team::GROUP_THREADS;
+#pragma unroll
+        for (int i=0; i<batches; ++i) {
+            int part = i*teams+id;
+            if (panels < teams && part >= panels) continue;
+            const int lane = threadIdx.x % team::GROUP_THREADS;
+            const int row = block*Rows+part*64;
+            if constexpr (Vector) {
+                data[i].prefetch(src,{row,col},lane);
+            } else {
+                // Factor the uniform row stride out of the per-lane address.
+                const bf16* base = &src[{row+lane/32,col+lane%32}];
+#pragma unroll
+                for (int j=0; j<8; ++j)
+                    data[i].values[j] = base[size_t(j)*8*src.cols()];
+            }
+        }
+        return;
+    }
+
+    __device__ void commit(panel (&dst)[panels]) const {
+        const int id = threadIdx.x / team::GROUP_THREADS;
+#pragma unroll
+        for (int i=0; i<batches; ++i) {
+            int part = i*teams+id;
+            if (panels >= teams || part < panels)
+                data[i].commit(dst[part],threadIdx.x % team::GROUP_THREADS);
+        }
+        return;
+    }
+};
+
+template<int R>
+__device__ inline void fragment(rt_bf<R,32>& dst, const panel* src, int wave) {
+    constexpr int per_panel = 64/R;
+    load(dst,subtile_inplace<R,32>(src[wave/per_panel],{wave%per_panel,0}));
+    return;
+}
+} // namespace detail
+
+struct block_coord { int m, n; };
+
+// Each consecutive group of M rows visits one column at a time.
+// The last group uses its actual height for both quotient and remainder.
+template<int Group>
+__host__ __device__ inline block_coord raster(int pid, int grid_m, int grid_n) {
+    static_assert(Group==1 || Group==2 || Group==4 || Group==8);
+    if constexpr (Group==1) return {pid/grid_n,pid%grid_n};
+    const int first = pid/(Group*grid_n)*Group;
+    const int height = grid_m-first < Group ? grid_m-first : Group;
+    const int local = pid-first*grid_n;
+    return {first+local%height,local/height};
+}
+
+template<int BM, int BN, int Waves, int Group, bool VA, bool VB>
+__global__ __launch_bounds__(Waves*64) void gemm_large(matrix a, matrix bt, matrix out) {
+    static_assert((BM==64 || BM==128) && (BN==64 || BN==128));
+    static_assert(Waves==4 || Waves==8);
+    static_assert(BM==128 || BN==128);
+    constexpr int wm = Waves==8 && BM==128 ? 4 : 2;
+    constexpr int wn = Waves/wm;
+    constexpr int r = BM/wm, c = BN/wn;
+    const int row = warpid()/wn, col = warpid()%wn;
+    const int grid_n = out.cols()/BN;
+    const auto [bm,bn] = raster<Group>(blockIdx.x,out.rows()/BM,grid_n);
+    __shared__ detail::panel as[2][BM/64], bs[2][BN/64];
+    detail::operand<BM,Waves,VA> next_a;
+    detail::operand<BN,Waves,VB> next_b;
+#ifdef KITTENS_GFX936
+    rt_fl<r,c,kittens::detail::mmac_native_l> acc;
+#else
+    rt_fl<r,c,col_l> acc;
+#endif
+    zero(acc);
+    next_a.prefetch(a,bm,0);
+    next_b.prefetch(bt,bn,0);
+    next_a.commit(as[0]);
+    next_b.commit(bs[0]);
+    __syncthreads(); // Publish slot 0.
+    const int tiles = a.cols()/32;
+    int cur = 0;
+    for (int t=1; t<tiles; ++t) {
+        next_a.prefetch(a,bm,t*32);
+        next_b.prefetch(bt,bn,t*32);
+        arch::schedule_boundary();
+        rt_bf<r,32> x;
+        rt_bf<c,32> y;
+        detail::fragment(x,as[cur],row);
+        detail::fragment(y,bs[cur],col);
+#ifdef KITTENS_GFX936
+        kittens::detail::mma_accumulate(acc,x,y,acc);
+#else
+        mma_ABt(acc,x,y,acc);
+#endif
+        arch::schedule_boundary();
+        // Slot 1 is initially free. Each subsequent reuse follows the
+        // barrier at which every wave finished reading the old slot.
+        cur ^= 1;
+        next_a.commit(as[cur]);
+        next_b.commit(bs[cur]);
+        __syncthreads(); // Publish t and retire reads of t-1.
+    }
+    rt_bf<r,32> x;
+    rt_bf<c,32> y;
+    detail::fragment(x,as[cur],row);
+    detail::fragment(y,bs[cur],col);
+#ifdef KITTENS_GFX936
+    kittens::detail::mma_accumulate(acc,x,y,acc);
+    arch::schedule_boundary();
+    rt_fl<r,c,col_l> dst;
+    kittens::detail::convert_layout(dst,acc);
+    store(out,dst,{bm*wm+row,bn*wn+col});
+#else
+    mma_ABt(acc,x,y,acc);
+    store(out,acc,{bm*wm+row,bn*wn+col});
+#endif
+    return;
+}
+
+template<int BM, int BN, int Waves, int Group=1>
+inline void launch_large(matrix a, matrix bt, matrix out, hipStream_t stream) {
+    const int blocks = (out.rows()/BM)*(out.cols()/BN);
+    if (group<4>::aligned(a,0)) {
+        if (group<4>::aligned(bt,0))
+            gemm_large<BM,BN,Waves,Group,true,true><<<blocks,Waves*64,0,stream>>>(a,bt,out);
+        else gemm_large<BM,BN,Waves,Group,true,false><<<blocks,Waves*64,0,stream>>>(a,bt,out);
+    } else {
+        if (group<4>::aligned(bt,0))
+            gemm_large<BM,BN,Waves,Group,false,true><<<blocks,Waves*64,0,stream>>>(a,bt,out);
+        else gemm_large<BM,BN,Waves,Group,false,false><<<blocks,Waves*64,0,stream>>>(a,bt,out);
+    }
+    HK_CHECK(hipGetLastError());
+    return;
+}
+} // namespace hk_gemm
