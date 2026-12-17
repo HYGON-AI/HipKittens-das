@@ -118,7 +118,10 @@ inline void launch(matrix a, matrix bt, matrix out, hipStream_t stream) {
         // Group M rows only on wide, deep grids with two vector operands.
         // The scalar paths and smaller grids measured better in row order.
         if (gm>=32 && gn>=56 && a.cols()/32>=64 && G::aligned(a,0) && G::aligned(bt,0)) {
-            gemm_large<128,128,8,4,true,true><<<gm*gn,512,0,stream>>>(a,bt,out);
+            if (a.cols()%64==0)
+                gemm_large_bk64<4><<<gm*gn,512,0,stream>>>(a,bt,out);
+            else
+                gemm_large<128,128,8,4,true,true><<<gm*gn,512,0,stream>>>(a,bt,out);
             HK_CHECK(hipGetLastError());
         } else {
             launch_large<128,128,8,1>(a,bt,out,stream);
@@ -138,10 +141,16 @@ inline void launch(matrix a, matrix bt, matrix out, hipStream_t stream) {
             if (gm>=24 && gn>=56 && k>=2048) {
                 const bool va = G::aligned(a,0), vb = G::aligned(bt,0);
                 if (va && vb) {
-                    if (k<4096)
-                        gemm_large<128,128,8,8,true,true><<<grid,512,0,stream>>>(a,bt,out);
-                    else
+                    if (k<4096) {
+                        if (k%64==0)
+                            gemm_large_bk64<8><<<grid,512,0,stream>>>(a,bt,out);
+                        else
+                            gemm_large<128,128,8,8,true,true><<<grid,512,0,stream>>>(a,bt,out);
+                    } else if (k%64==0) {
+                        gemm_large_bk64<4><<<grid,512,0,stream>>>(a,bt,out);
+                    } else {
                         gemm_large<128,128,8,4,true,true><<<grid,512,0,stream>>>(a,bt,out);
+                    }
                     HK_CHECK(hipGetLastError());
                     return;
                 }

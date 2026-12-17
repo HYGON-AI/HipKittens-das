@@ -55,7 +55,9 @@ struct operand {
     }
 };
 
-template<int R>
+// Specialize by K tile so DTK inlines the two pipelines independently.
+// Sharing this instantiation changes the BK32 fallback's address arithmetic.
+template<int R, int BK=32>
 __device__ inline void fragment(rt_bf<R,32>& dst, const panel* src, int wave) {
     constexpr int per_panel = 64/R;
     load(dst,subtile_inplace<R,32>(src[wave/per_panel],{wave%per_panel,0}));
@@ -142,13 +144,79 @@ __global__ __launch_bounds__(Waves*64) void gemm_large(matrix a, matrix bt, matr
     return;
 }
 
+// One 32 KiB LDS buffer holds both K32 halves of a 128x128x64 tile.
+// Prefetch both halves together, then accumulate them in K order.
+template<int Group>
+__global__ __launch_bounds__(512) void gemm_large_bk64(matrix a, matrix bt, matrix out) {
+    const int row = warpid()/2, col = warpid()%2;
+    const auto [bm,bn] = raster<Group>(blockIdx.x,out.rows()/128,out.cols()/128);
+    __shared__ detail::panel as[2][2], bs[2][2];
+    detail::operand<128,8,true> next_a[2], next_b[2];
+    rt_fl<32,64,kittens::detail::acc_layout> acc;
+    zero(acc);
+    auto prefetch = [&](int k) {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            next_a[h].prefetch(a,bm,k+32*h);
+            next_b[h].prefetch(bt,bn,k+32*h);
+        }
+    };
+    auto commit = [&]() {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            next_a[h].commit(as[h]);
+            next_b[h].commit(bs[h]);
+        }
+    };
+    auto consume = [&]() {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            rt_bf<32,32> x;
+            rt_bf<64,32> y;
+            detail::fragment<32,64>(x,as[h],row);
+            detail::fragment<64,64>(y,bs[h],col);
+#ifdef KITTENS_GFX936
+            kittens::detail::mma_accumulate(acc,x,y,acc);
+#else
+            mma_ABt(acc,x,y,acc);
+#endif
+            if (h==0) arch::schedule_boundary();
+        }
+    };
+    prefetch(0);
+    commit();
+    __syncthreads();
+    for (int t=1; t<a.cols()/64; ++t) {
+        prefetch(64*t);
+        arch::schedule_boundary();
+        consume();
+        arch::schedule_boundary();
+        __syncthreads(); // Retire all reads before overwriting either half.
+        commit();
+        __syncthreads(); // Publish both halves to all eight waves.
+    }
+    consume();
+#ifdef KITTENS_GFX936
+    arch::schedule_boundary();
+    rt_fl<32,64,col_l> dst;
+    kittens::detail::convert_layout(dst,acc);
+    store(out,dst,{bm*4+row,bn*2+col});
+#else
+    store(out,acc,{bm*4+row,bn*2+col});
+#endif
+    return;
+}
+
 template<int BM, int BN, int Waves, int Group=1>
 inline void launch_large(matrix a, matrix bt, matrix out, hipStream_t stream) {
     const int blocks = (out.rows()/BM)*(out.cols()/BN);
     if (group<4>::aligned(a,0)) {
-        if (group<4>::aligned(bt,0))
-            gemm_large<BM,BN,Waves,Group,true,true><<<blocks,Waves*64,0,stream>>>(a,bt,out);
-        else gemm_large<BM,BN,Waves,Group,true,false><<<blocks,Waves*64,0,stream>>>(a,bt,out);
+        if (group<4>::aligned(bt,0)) {
+            if (BM==128 && BN==128 && Waves==8 && a.cols()%64==0)
+                gemm_large_bk64<Group><<<blocks,512,0,stream>>>(a,bt,out);
+            else
+                gemm_large<BM,BN,Waves,Group,true,true><<<blocks,Waves*64,0,stream>>>(a,bt,out);
+        } else gemm_large<BM,BN,Waves,Group,true,false><<<blocks,Waves*64,0,stream>>>(a,bt,out);
     } else {
         if (group<4>::aligned(bt,0))
             gemm_large<BM,BN,Waves,Group,false,true><<<blocks,Waves*64,0,stream>>>(a,bt,out);
