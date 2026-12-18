@@ -10,8 +10,11 @@ namespace kittens {
 template<int Waves> struct group {
     static_assert(Waves == 4, "Only the four-wave GEMM group is implemented");
     static constexpr int GROUP_THREADS = Waves * WARP_THREADS;
-    using source = gl<bf16,-1,-1,-1,-1>;
-    __host__ __device__ static bool aligned(const source& src, int col) {
+    template<class T> using matrix = gl<T,-1,-1,-1,-1>;
+    using source = matrix<bf16>;
+    template<class T>
+    __host__ __device__ static bool aligned(const matrix<T>& src, int col) {
+        static_assert(std::is_same_v<T,bf16> || std::is_same_v<T,half>);
         return (reinterpret_cast<uintptr_t>(src.raw_ptr) & 15) == 0 &&
                src.cols() % 8 == 0 && col % 8 == 0;
     }
@@ -19,15 +22,15 @@ template<int Waves> struct group {
     // Vector requires aligned(src,p.c). The two phases can be separated
     // by independent work. tid is local to one four-wave panel team.
     // Both phases must use the same tid in [0,GROUP_THREADS).
-    template<int R, int C, bool Vector>
+    template<int R, int C, bool Vector, class T = bf16>
     struct transfer {
         static_assert(R*C % GROUP_THREADS == 0);
         static constexpr int width = R*C/GROUP_THREADS;
         static_assert(!Vector || (R == 64 && C == 32 && width == 8 &&
-                      alignof(st_bf<R,C>) >= 16));
-        alignas(16) bf16 values[width];
+                      alignof(st<T,R,C>) >= 16));
+        alignas(16) T values[width];
 
-        __device__ void prefetch(const source& src, coord<> p, int tid=threadIdx.x) {
+        __device__ void prefetch(const matrix<T>& src, coord<> p, int tid=threadIdx.x) {
             if constexpr (Vector) {
                 const int j = tid * width;
                 const auto* in = &src[{p.b,p.d,p.r+j/C,p.c+j%C}];
@@ -42,7 +45,7 @@ template<int Waves> struct group {
             return;
         }
 
-        __device__ void commit(st_bf<R,C>& dst, int tid=threadIdx.x) const {
+        __device__ void commit(st<T,R,C>& dst, int tid=threadIdx.x) const {
             if constexpr (Vector) {
                 const int addr = dst.index(tid * width);
                 // Bit 2 exchanges the two 8 B halves within a physical block.
@@ -65,21 +68,21 @@ template<int Waves> struct group {
         }
     };
 
-    template<int R, int C, class Coord = coord<st_bf<R,C>>>
-    __device__ static void load(st_bf<R,C>& dst, const gl<bf16,-1,-1,-1,-1>& src,
+    template<int R, int C, class T, class Coord = coord<st<T,R,C>>>
+    __device__ static void load(st<T,R,C>& dst, const matrix<T>& src,
                                 Coord idx) {
-        static_assert(std::is_same_v<Coord,coord<>> || std::is_same_v<Coord,coord<st_bf<R,C>>>,
+        static_assert(std::is_same_v<Coord,coord<>> || std::is_same_v<Coord,coord<st<T,R,C>>>,
                       "Coordinate must be in elements or match the shared tile");
         auto p = idx.unit_coord();
         if constexpr (R == 64 && C == 32) {
             if (aligned(src,p.c)) {
-                transfer<R,C,true> batch;
+                transfer<R,C,true,T> batch;
                 batch.prefetch(src,p);
                 batch.commit(dst);
                 return;
             }
         }
-        transfer<R,C,false> batch;
+        transfer<R,C,false,T> batch;
         batch.prefetch(src,p);
         batch.commit(dst);
         return;

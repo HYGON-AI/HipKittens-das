@@ -11,7 +11,8 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-tags=(BAD_TYPE BAD_LAYOUT BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
+tags=(BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
+      BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
 if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA); fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
@@ -19,7 +20,7 @@ for tag in "${tags[@]}"; do
     fi
     case "$tag" in
         BAD_NATIVE_STORE) expected="Convert native MMAC layout" ;;
-        BAD_NATIVE_MMA) expected="no matching function for call to 'mma_ABt'" ;;
+        BAD_NATIVE_MMA|BAD_HALF_ACC|BAD_MIXED_MMA) expected="no matching function for call to 'mma_ABt'" ;;
         BAD_ST_SHAPE)
             # Clang may print the alias parameters R/C instead of Rows/Cols.
             grep -Eq "deduced conflicting values for parameter '(R|Rows)' .*32.*64" "$out/$tag.log"

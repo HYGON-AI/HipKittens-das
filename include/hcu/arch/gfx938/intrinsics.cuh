@@ -16,8 +16,9 @@
 namespace kittens::arch {
 inline constexpr char target[] = "gfx938";
 using i16x4 = short __attribute__((ext_vector_type(4)));
+using f16x4 = _Float16 __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
-static_assert(sizeof(i16x4) == 8 && sizeof(f32x4) == 16);
+static_assert(sizeof(i16x4) == 8 && sizeof(f16x4) == 8 && sizeof(f32x4) == 16);
 
 // Restrict instruction scheduling only. No wait or workgroup synchronization.
 __device__ inline void schedule_boundary() {
@@ -59,6 +60,34 @@ __device__ inline void wait_lds() {
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #endif
     return;
+}
+
+__device__ inline f32x4 mmac_f16(f16x4 a, f16x4 b, f32x4 c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(a, b, c, true, true);
+#else
+    (void)a; (void)b; (void)c;
+    __builtin_unreachable();
+#endif
+}
+
+__host__ __device__ inline uint16_t fp16_bits(float x) {
+#if !defined(__HIP_DEVICE_COMPILE__)
+    // Host casts canonicalize NaNs. Preserve sign and high payload as on HCU.
+    const auto u = std::bit_cast<uint32_t>(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u)
+        return uint16_t(((u >> 16) & 0x8000u) | 0x7e00u | ((u >> 13) & 0x3ffu));
+#endif
+    return std::bit_cast<uint16_t>(static_cast<_Float16>(x));
+}
+
+__device__ inline uint32_t fp16_pair_bits(float x, float y) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return std::bit_cast<uint32_t>(__builtin_hcu_cvt_pk_f16_f32(0, x, 0, y, false, 0));
+#else
+    (void)x; (void)y;
+    __builtin_unreachable();
+#endif
 }
 
 __host__ __device__ inline uint16_t bf16_bits(float x) {

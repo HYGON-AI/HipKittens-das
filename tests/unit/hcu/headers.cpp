@@ -4,6 +4,19 @@
 #include "kittens.cuh"
 using namespace kittens;
 using view = gl<bf16,-1,-1,-1,-1>;
+using half_view = gl<half,-1,-1,-1,-1>;
+static_assert(std::is_same_v<rt_hf<16,16>::dtype,half_2>);
+
+__global__ void smoke_half(half_view a, half_view bt, half_view out) {
+    rt_hf<16,16> x, y;
+    rt_fl<16,16,col_l> acc;
+    load(x,a,{0,0});
+    load(y,bt,{0,0});
+    zero(acc);
+    mma_ABt(acc,x,y,acc);
+    store(out,acc,{0,0});
+    return;
+}
 
 __global__ void smoke(view a, view bt, view out) {
     (void)a; (void)bt; (void)out; // Negative branches use only a subset.
@@ -20,6 +33,17 @@ __global__ void smoke(view a, view bt, view out) {
 #elif defined(BAD_LAYOUT)
     rt_bf<16,16,col_l> invalid;
     (void)invalid;
+#elif defined(BAD_HALF_LAYOUT)
+    rt_hf<16,16,col_l> invalid;
+    (void)invalid;
+#elif defined(BAD_HALF_ACC)
+    rt_hf<16,16> x;
+    mma_ABt(x,x,x,x);
+#elif defined(BAD_MIXED_MMA)
+    rt_hf<16,16> x;
+    rt_bf<16,16> y;
+    rt_fl<16,16,col_l> acc;
+    mma_ABt(acc,x,y,acc);
 #elif defined(BAD_LOAD_COORD)
     rt_bf<16,16> x;
     load(x,a,coord<rt_bf<16,32>>{1,2});

@@ -76,10 +76,19 @@ __device__ inline void mma_ABt_base(rt_base<float,detail::acc_layout>& d, const 
     return;
 }
 
+__device__ inline void mma_ABt_base(rt_base<float,detail::acc_layout>& d, const rt_base<half,row_l>& a,
+                                    const rt_base<half,row_l>& b, const rt_base<float,detail::acc_layout>& c) {
+    auto dv = arch::mmac_f16(std::bit_cast<arch::f16x4>(a.data), std::bit_cast<arch::f16x4>(b.data),
+                             std::bit_cast<arch::f32x4>(c.data));
+    d.data[0] = {dv[0], dv[1]};
+    d.data[1] = {dv[2], dv[3]};
+    return;
+}
+
 namespace detail {
-template<int M, int N, int K>
-__device__ inline void mma_accumulate(rt_fl<M,N,acc_layout>& d, const rt_bf<M,K>& a,
-                                     const rt_bf<N,K>& bt, const rt_fl<M,N,acc_layout>& c) {
+template<int M, int N, int K, class T>
+__device__ inline void mma_accumulate(rt_fl<M,N,acc_layout>& d, const rt<T,M,K>& a,
+                                     const rt<T,N,K>& bt, const rt_fl<M,N,acc_layout>& c) {
 #pragma unroll
     for (int i=0; i<M/16; ++i) {
 #pragma unroll
@@ -95,9 +104,9 @@ __device__ inline void mma_accumulate(rt_fl<M,N,acc_layout>& d, const rt_bf<M,K>
 }
 } // namespace detail
 
-template<int M, int N, int K>
-__device__ inline void mma_ABt(rt_fl<M,N,col_l>& d, const rt_bf<M,K>& a,
-                              const rt_bf<N,K>& bt, const rt_fl<M,N,col_l>& c) {
+template<int M, int N, int K, class T>
+__device__ inline void mma_ABt(rt_fl<M,N,col_l>& d, const rt<T,M,K>& a,
+                              const rt<T,N,K>& bt, const rt_fl<M,N,col_l>& c) {
 #ifdef KITTENS_GFX936
     rt_fl<M,N,detail::mmac_native_l> native;
     detail::convert_layout(native,c);

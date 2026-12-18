@@ -45,12 +45,37 @@ inline uint16_t reference_bits(float x) {
     return top + (low > 0x8000 || (low == 0x8000 && (top & 1)));
 }
 inline bf16 quantize(float x) { return std::bit_cast<bf16>(reference_bits(x)); }
+
+// Integer reference independent of HIP and the host FP rounding mode.
+inline uint16_t fp16_reference_bits(float x) {
+    const uint32_t bits = std::bit_cast<uint32_t>(x);
+    const uint16_t sign = (bits >> 16) & 0x8000;
+    const int e = int((bits >> 23) & 255) - 127;
+    const uint32_t frac = bits & 0x7fffff;
+    if (e == 128 && frac) return sign | 0x7e00 | (frac >> 13);
+    if (e > 15) return sign | 0x7c00;
+    if (e < -25) return sign;
+    // Subnormals round at a fixed 2^-24 spacing. A carry can promote
+    // a subnormal to normal or the largest finite binade to infinity.
+    const int shift = e < -14 ? -e-1 : 13;
+    const uint32_t sig = frac | 0x800000;
+    const uint32_t mid = 1u << (shift-1);
+    const uint32_t rem = sig & (2*mid-1);
+    uint32_t q = sig >> shift;
+    q += rem > mid || (rem == mid && (q & 1));
+    return sign | ((e < -14 ? 0 : (e+14)*1024) + q);
+}
+
+inline float expand(half x) {
+    return static_cast<float>(std::bit_cast<_Float16>(x));
+}
 inline float expand(bf16 x) {
     return std::bit_cast<float>(uint32_t(std::bit_cast<uint16_t>(x)) << 16);
 }
 inline float expand(float x) { return x; }
 
-inline void fill(vector<bf16>& a, vector<bf16>& b, int k, int mode) {
+template<class T>
+inline void fill(vector<T>& a, vector<T>& b, int k, int mode) {
     std::mt19937 gen(0);
     std::uniform_real_distribution<float> dist(mode==3 ? 0.1f : -1.f, mode==3 ? 1.1f : 1.f);
     for (auto* input : {&a, &b}) {
@@ -62,13 +87,15 @@ inline void fill(vector<bf16>& a, vector<bf16>& b, int k, int mode) {
             else if (mode==1) x = (row*(left?3:7)+col*(left?5:2)+1)%11-5;
             else if (mode>=4) x = col/32==mode-4 ? 1+(row+col)%3 : 0;
             else x=dist(gen);
-            (*input)[i]=quantize(x);
+            if constexpr (std::is_same_v<T,half>) (*input)[i]=std::bit_cast<half>(fp16_reference_bits(x));
+            else (*input)[i]=quantize(x);
         }
     }
     return;
 }
 
-inline vector<float> reference(const vector<bf16>& a, const vector<bf16>& bt,
+template<class T>
+inline vector<float> reference(const vector<T>& a, const vector<T>& bt,
                                int m, int n, int k, const vector<float>& c0={}) {
     vector<float> x(a.size()), y(bt.size()), out(m*n);
     for (size_t i=0; i<a.size(); ++i) x[i]=expand(a[i]);
