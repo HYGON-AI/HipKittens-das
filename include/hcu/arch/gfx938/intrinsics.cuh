@@ -46,8 +46,23 @@ __device__ inline uint32_t bf16_pair_bits(float x, float y) {
 #endif
 }
 
+__device__ inline float from_lane(float x, int src) {
+    return __shfl(x,src,64);
+}
+
 __device__ inline uint32_t shuffle_word(uint32_t word, int lane) {
     return __shfl(word,lane,64);
+}
+
+template<int Control>
+__device__ inline float permute_row(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return std::bit_cast<float>(__builtin_amdgcn_mov_dpp(
+        std::bit_cast<uint32_t>(x),Control,15,15,false));
+#else
+    (void)x;
+    __builtin_unreachable();
+#endif
 }
 
 __device__ inline uint32_t swap_neighbor_lanes(uint32_t u) {

@@ -113,6 +113,64 @@ __global__ void smoke(view a, view bt, view out) {
     rt_bf<16,32,row_l> y;
     rt_fl<16,16,col_l> c;
     mma_AtBt(c,x,y,c);
+#elif defined(BAD_ROW_MAX_LAYOUT)
+    rt_bf<32,48> x;
+    rv<bf16,32,naive_l> v;
+    row_max(v,x);
+#elif defined(BAD_ROW_MAX_LENGTH)
+    rt_bf<32,48> x;
+    rv<bf16,16,ortho_l> v;
+    row_max(v,x);
+#elif defined(BAD_ROW_MAX_DTYPE)
+    rt_bf<32,48> x;
+    rv<half,32,ortho_l> v;
+    row_max(v,x);
+#elif defined(BAD_COL_MAX_LAYOUT)
+    rt_bf<32,48> x;
+    rv<bf16,48,naive_l> v;
+    col_max(v,x);
+#elif defined(BAD_COL_MAX_LENGTH)
+    rt_bf<32,48> x;
+    rv<bf16,16,align_l> v;
+    col_max(v,x);
+#elif defined(BAD_COL_MAX_DTYPE)
+    rt_bf<32,48> x;
+    rv<half,48,align_l> v;
+    col_max(v,x);
+#elif defined(BAD_SUB_ROW_LAYOUT)
+    rt_bf<32,48> x;
+    rv<bf16,32,naive_l> v;
+    sub_row(x,x,v);
+#elif defined(BAD_SUB_ROW_LENGTH)
+    rt_bf<32,48> x;
+    rv<bf16,16,ortho_l> v;
+    sub_row(x,x,v);
+#elif defined(BAD_SUB_ROW_DTYPE)
+    rt_bf<32,48> x;
+    rv<half,32,ortho_l> v;
+    sub_row(x,x,v);
+#elif defined(BAD_SUB_COL_LAYOUT)
+    rt_bf<32,48> x;
+    rv<bf16,48,naive_l> v;
+    sub_col(x,x,v);
+#elif defined(BAD_SUB_COL_LENGTH)
+    rt_bf<32,48> x;
+    rv<bf16,16,align_l> v;
+    sub_col(x,x,v);
+#elif defined(BAD_SUB_COL_DTYPE)
+    rt_bf<32,48> x;
+    rv<half,48,align_l> v;
+    sub_col(x,x,v);
+#elif defined(BAD_RV)
+    (void)sizeof(rv_fl<17>);
+#elif defined(BAD_SV)
+    (void)sizeof(sv_hf<0>);
+#elif defined(BAD_AXIS)
+    rt_bf<16,16> x;
+    load<3>(x,a,{0,0});
+#elif defined(BAD_STORE_AXIS)
+    rt_bf<16,16> x;
+    store<-1>(out,x,{0,0});
 #elif defined(BAD_LOAD_COORD)
     rt_bf<16,16> x;
     load(x,a,coord<rt_bf<16,32>>{1,2});

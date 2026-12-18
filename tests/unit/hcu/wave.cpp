@@ -712,7 +712,650 @@ void test_tile_ops() {
     return;
 }
 
+namespace wave_ops {
+using namespace kittens;
+template<class T> void same(T got, T expected, const char* where) {
+    if (std::bit_cast<word<T>>(got)!=std::bit_cast<word<T>>(expected)) {
+        std::cerr<<where<<" got="<<expand(got)<<" ref="<<expand(expected)<<"\n";
+        throw std::runtime_error(where);
+    }
+    return;
+}
+
+template<class V>
+__device__ inline void arithmetic(V* dst, V x, V y, V z) {
+    namespace op = base_ops;
+    dst[0] = op::zero::op<V>();
+    dst[1] = op::one::op<V>();
+    dst[2] = op::pos_infty::op<V>();
+    dst[3] = op::neg_infty::op<V>();
+    dst[4] = op::copy::op(x);
+    dst[5] = op::copy2::op(x,y);
+    dst[6] = op::sum::op(x,y);
+    dst[7] = op::sub::op(x,y);
+    dst[8] = op::mul::op(x,y);
+    dst[9] = op::div::op(x,y);
+    dst[10] = op::max::op(x,y);
+    dst[11] = op::min::op(x,y);
+    dst[12] = op::abs::op(x);
+    dst[13] = op::relu::op(x);
+    dst[14] = op::exp::op(x);
+    dst[15] = op::exp2::op(x);
+    dst[16] = op::log::op(x);
+    dst[17] = op::log2::op(x);
+    dst[18] = op::fma_AxBtC::op(x,y,z);
+    dst[19] = op::fma_AxCtB::op(x,y,z);
+    dst[20] = op::max::op(x,dst[3]);
+    dst[21] = op::max::op(dst[3],x);
+    dst[22] = op::min::op(x,dst[2]);
+    dst[23] = op::min::op(dst[2],x);
+    return;
+}
+
+template<class T>
+__global__ void arithmetic_kernel(const T* input, T* output) {
+    using P = typename base_types::packing<T>::packed_type;
+    int l = laneid();
+    const T* x = input+2*l;
+    T* y = output+96*l;
+    arithmetic(y,x[0],x[128],x[256]);
+    arithmetic(y+24,x[1],x[129],x[257]);
+    P p[24];
+    arithmetic(p,P{x[0],x[1]},P{x[128],x[129]},P{x[256],x[257]});
+#pragma unroll
+    for (int i=0; i<24; ++i) {
+        y[48+i]=p[i].x;
+        y[72+i]=p[i].y;
+    }
+    return;
+}
+
+template<class T> void test_arithmetic() {
+    vector<T> input(384);
+    const float edge[] = {0.f,-0.f,INFINITY,-INFINITY,NAN,-128,-1000,-149,-150,
+        0x1p-24f,0x1p-133f,0x1p-149f,1.f,1.0078125f,1.f,1.0009765625f,65504,-1,2};
+    for (int i=0; i<128; ++i) {
+        input[i]=rounded<T>(i<int(std::size(edge)) ? edge[i] : (i-75)*0.125f);
+        input[128+i]=rounded<T>(i<2 ? (i==0 ? -0.f : 0.f) : i==4 ? 3.f :
+                              i==12 || i==13 ? 0x1p-8f : i==14 || i==15 ? 0x1p-11f :
+                              i==17 ? NAN : (i%9-4)*0.25f);
+        input[256+i]=rounded<T>((i%13-6)*0.5f);
+    }
+    buffer<T> src(input), dst(128*48);
+    arithmetic_kernel<<<1,64>>>(src.ptr,dst.ptr);
+    finish();
+    auto out=dst.read();
+    for (int i=0; i<128; ++i) {
+        float a=expand(input[i]), b=expand(input[128+i]), c=expand(input[256+i]);
+        bool nan=std::isnan(a)||std::isnan(b);
+        float hi=nan ? NAN : (a==b ? (std::signbit(a)?b:a) : std::max(a,b));
+        float lo=nan ? NAN : (a==b ? (std::signbit(a)?a:b) : std::min(a,b));
+        float ref[]={0,1,INFINITY,-INFINITY,a,b,a+b,a-b,a*b,a/b,hi,lo,std::abs(a),
+                     std::isnan(a)?a:std::max(0.f,a),std::exp(a),std::exp2(a),
+                     std::log(a),std::log2(a),std::fma(a,b,c),std::fma(a,c,b),a,a,a,a};
+        for (int k=0; k<24; ++k) {
+            int offset=96*(i/2)+24*(i%2)+k;
+            T scalar=out[offset], pair=out[offset+48], expected=rounded<T>(ref[k]);
+            if (std::isnan(ref[k])) {
+                if (!std::isnan(expand(scalar)) || !std::isnan(expand(pair)))
+                    throw std::runtime_error("NaN propagation");
+                continue;
+            }
+            same(pair,scalar,"packed arithmetic");
+            if (k>=14 && k<=17 && std::isfinite(ref[k]) && ref[k]!=0 &&
+                std::abs(ref[k])>=0x1p-126f && expand(expected)!=0.f) {
+                auto u=std::bit_cast<word<T>>(scalar), v=std::bit_cast<word<T>>(expected);
+                if (std::max(u,v)-std::min(u,v)<=2) continue;
+            }
+            same(scalar,expected,"scalar arithmetic");
+        }
+    }
+    return;
+}
+
+// Three independently converted memory paths plus every destination layout.
+template<class D, class L, class V>
+__device__ void converted(view<D> out, int row, const V& x, D* slots) {
+    rv<D,80,L> y;
+    copy(y,x);
+    store(out,y,{row,1});
+    using Dest = decltype(y);
+#pragma unroll
+    for (int i=0; i<Dest::outer_dim; ++i)
+#pragma unroll
+        for (int s=0; s<Dest::slots; ++s)
+            slots[64*(i*Dest::slots+s)+laneid()] = y.slot(i,s);
+    return;
+}
+
+template<class S, class D, class L>
+__global__ void vector_io(view<S> input, view<D> out, D* slots) {
+    __shared__ sv<S,80> sm;
+    __shared__ sv<D,80> converted_sm;
+    rv<S,80,L> x;
+    rv<D,80,L> y;
+    load(x,input,{1,1});
+    store(out,x,{0,1});
+    store(sm,x);
+    store(converted_sm,x);
+    __syncthreads();
+    load(y,sm);
+    store(out,y,{1,1});
+    load(y,converted_sm);
+    store(out,y,{2,1});
+    load(y,input,{1,1});
+    store(out,y,{3,1});
+    converted<D,naive_l>(out,4,x,slots+1280);
+    converted<D,ortho_l>(out,5,x,slots+2560);
+    converted<D,align_l>(out,6,x,slots+3840);
+    using V = decltype(y);
+#pragma unroll
+    for (int i=0; i<V::outer_dim; ++i)
+#pragma unroll
+        for (int s=0; s<V::slots; ++s)
+            slots[64*(i*V::slots+s)+laneid()]=y.slot(i,s);
+    return;
+}
+
+template<class V> int physical(int i,int lane,int s) {
+    if constexpr (V::is_naive) return 64*i+lane;
+    if constexpr (V::is_ortho) return 16*i+lane%16;
+    return 16*i+4*(lane/16)+s;
+}
+
+template<class S, class D, class L> void check_io() {
+    using V = rv<D,80,L>;
+    constexpr int stride=177;
+    vector<S> src(2*stride,rounded<S>(-13));
+    for (int j=0;j<80;++j) src[stride+80+j]=rounded<S>((j-31)*0.137f);
+    buffer<S> a(src);
+    buffer<D> b(vector<D>(7*stride,rounded<D>(-123))), slots(4*1280);
+    vector_io<S,D,L><<<1,64>>>(a.matrix(2,stride),b.matrix(7,stride),slots.ptr);
+    finish();
+    auto y=b.read(), raw=slots.read();
+    auto ref=[&](int j) { return rounded<D>(expand(src[stride+80+j])); };
+    for (int i=0;i<7*stride;++i) {
+        int j=i%stride-80;
+        same(y[i],j>=0 && j<80 ? ref(j) : rounded<D>(-123),"vector storage/guard");
+    }
+    auto check=[&]<class W>(int start) {
+        for (int i=0;i<W::outer_dim;++i)
+            for (int s=0;s<W::slots;++s)
+                for (int l=0;l<64;++l) {
+                    int j=physical<W>(i,l,s);
+                    same(raw[start+64*(i*W::slots+s)+l],j<80 ? ref(j) : rounded<D>(0),"vector slot");
+                }
+        return;
+    };
+    check.template operator()<V>(0);
+    check.template operator()<rv<D,80,naive_l>>(1280);
+    check.template operator()<rv<D,80,ortho_l>>(2560);
+    check.template operator()<rv<D,80,align_l>>(3840);
+    return;
+}
+
+template<class S, class D> void check_layouts() {
+    check_io<S,D,naive_l>();
+    check_io<S,D,ortho_l>();
+    check_io<S,D,align_l>();
+    return;
+}
+
+template<class V>
+__global__ void vector_reduce_kernel(view<typename V::T> input, typename V::T* y) {
+    using T = typename V::T;
+    V x;
+    load(x,input);
+    // Poison inactive slots to detect reductions that include padding.
+    if constexpr (V::is_naive && V::length%64!=0)
+        if (laneid()>=V::length%64) x[V::outer_dim-1][0]=base_types::constants<T>::pos_infty();
+    T a = base_types::convertor<T,float>::convert(2.f);
+    y+=8*laneid();
+    kittens::max(y[0],x); kittens::max(y[1],x,a);
+    kittens::min(y[2],x); kittens::min(y[3],x,a);
+    sum(y[4],x); sum(y[5],x,a);
+    prod(y[6],x); prod(y[7],x,a);
+    return;
+}
+
+template<class V> void check_reduction() {
+    using T=typename V::T;
+    int n=V::length;
+    for (int mode=0;mode<3;++mode) {
+        vector<T> x(n,rounded<T>(mode==1 ? -0.f : 1.f));
+        if (mode==0) {
+            x[0]=rounded<T>(-1);
+            x[n-1]=rounded<T>(0.5f);
+            x[n/2]=rounded<T>(4);
+        }
+        if (mode==2) x[n-1]=rounded<T>(NAN);
+        buffer<T> a(x), b(64*8);
+        vector_reduce_kernel<V><<<1,64>>>(a.matrix(1,n),b.ptr);
+        finish();
+        auto result=b.read();
+        float total=n+0.5f;
+        float ref[]={4,4,-1,-1,total,total+2,-2,-4};
+        float zeros[]={-0.f,2,-0.f,-0.f,-0.f,2,0.f,0.f};
+        for (int i=0;i<64*8;++i) {
+            same(result[i],result[i%8],"wave broadcast");
+            if (mode==2) {
+                if (!std::isnan(expand(result[i]))) throw std::runtime_error("wave NaN");
+            } else same(result[i],rounded<T>((mode ? zeros : ref)[i%8]),"vector reduce");
+        }
+    }
+    return;
+}
+
+template<class T, int N> void check_lengths() {
+    check_reduction<rv<T,N,naive_l>>();
+    check_reduction<rv<T,N,align_l>>();
+    check_reduction<rv<T,N,ortho_l>>();
+    return;
+}
+
+template<int Axis>
+__global__ void axis_io(view<float> a, view<float> b) {
+    rt_fl<16,16,col_l> x;
+    load<Axis>(x,a,{1,1,1,1});
+    store<Axis>(b,x,{1,1,1,1});
+    return;
+}
+template<int Axis> void check_axis() {
+    const int b=Axis==0?32:2,d=Axis==1?32:2,r=Axis==2?32:2,n=b*d*r*32;
+    vector<float> data(n);
+    for (int i=0;i<n;++i) data[i]=float(i);
+    buffer<float> in(data),out(vector<float>(n,-1));
+    axis_io<Axis><<<1,64>>>({in.ptr,b,d,r,32},{out.ptr,b,d,r,32});
+    finish();
+    auto y=out.read();
+    for (int i=0;i<n;++i) {
+        bool valid=i%32>=16 && (i/32)%r>=r/2 && (i/32/r)%d>=d/2 && i/32/r/d>=b/2;
+        same(y[i],valid ? float(i) : -1.f,"tile axes");
+    }
+    return;
+}
+
+template<class S> void test_vectors() {
+    test_arithmetic<S>();
+    check_layouts<S,bf16>();
+    check_layouts<S,half>();
+    check_layouts<S,float>();
+    check_lengths<S,16>();
+    check_lengths<S,32>();
+    check_lengths<S,48>();
+    check_lengths<S,64>();
+    check_lengths<S,80>();
+    check_lengths<S,96>();
+    check_lengths<S,128>();
+    return;
+}
+
+template<class V> __device__ void save_vector(typename V::T* out, const V& v, int op) {
+#pragma unroll
+    for (int i=0; i<V::outer_dim; ++i)
+#pragma unroll
+        for (int s=0; s<V::slots; ++s)
+            out[768*op+64*(i*V::slots+s)+laneid()] = v.slot(i,s);
+    return;
+}
+
+template<class X>
+__global__ void axes(view<typename X::T> input, typename X::T* y) {
+    X x;
+    load(x,input,{0,0});
+    typename X::col_vec r, ra;
+    typename X::row_vec c, ca;
+    one(ra); add(ra,ra,ra);
+    one(ca); add(ca,ca,ca);
+    row_max(r,x); save_vector(y,r,0);
+    row_max(r,x,ra); save_vector(y,r,1);
+    row_min(r,x); save_vector(y,r,2);
+    row_min(r,x,ra); save_vector(y,r,3);
+    row_sum(r,x); save_vector(y,r,4);
+    row_sum(r,x,ra); save_vector(y,r,5);
+    row_prod(r,x); save_vector(y,r,6);
+    row_prod(r,x,ra); save_vector(y,r,7);
+    col_max(c,x); save_vector(y,c,8);
+    col_max(c,x,ca); save_vector(y,c,9);
+    col_min(c,x); save_vector(y,c,10);
+    col_min(c,x,ca); save_vector(y,c,11);
+    col_sum(c,x); save_vector(y,c,12);
+    col_sum(c,x,ca); save_vector(y,c,13);
+    col_prod(c,x); save_vector(y,c,14);
+    col_prod(c,x,ca); save_vector(y,c,15);
+    auto part = subtile_inplace<16>(x,1);
+    typename decltype(part)::col_vec sub;
+    row_sum(sub,part);
+    save_vector(y,sub,16);
+    col_sum(c,part);
+    save_vector(y,c,17);
+    return;
+}
+
+template<class X>
+__global__ void affine(view<typename X::T> input, view<typename X::T> rows,
+                       view<typename X::T> cols, view<typename X::T> out) {
+    X x, y;
+    typename X::col_vec r;
+    typename X::row_vec c;
+    load(x,input,{0,0});
+    load(r,rows); load(c,cols);
+    broadcast_row(y,r); store(out,y,{0,0});
+    broadcast_col(y,c); store(out,y,{1,0});
+    add_row(y,x,r); store(out,y,{2,0});
+    sub_row(y,x,r); store(out,y,{3,0});
+    mul_row(y,x,r); store(out,y,{4,0});
+    div_row(y,x,r); store(out,y,{5,0});
+    add_col(y,x,c); store(out,y,{6,0});
+    sub_col(y,x,c); store(out,y,{7,0});
+    mul_col(y,x,c); store(out,y,{8,0});
+    div_col(y,x,c); store(out,y,{9,0});
+    row_map<base_ops::fma_AxCtB>(y,x,x,r); store(out,y,{10,0});
+    col_map<base_ops::fma_AxBtC>(y,x,x,c); store(out,y,{11,0});
+    ones(y);
+    auto lower = subtile_inplace<16>(x,1);
+    add_col(subtile_inplace<16>(y,1),lower,c);
+    store(out,y,{12,0});
+    return;
+}
+
+template<class V> void check_slots(const vector<typename V::T>& raw, int op, const vector<float>& data,
+                                    int first=0, int end=32) {
+    bool row=op<8 || op==16;
+    for (int i=0;i<V::outer_dim;++i)
+        for (int s=0;s<V::slots;++s)
+            for (int l=0;l<64;++l) {
+                int index=physical<V>(i,l,s);
+                float hi=-INFINITY,lo=INFINITY,total=0,product=1;
+                for (int k=0;k<(row?48:end-first);++k) {
+                    float a=data[row ? (first+index)*48+k : (first+k)*48+index];
+                    hi=std::max(hi,a); lo=std::min(lo,a);
+                    total+=a; product*=a;
+                }
+                float values[]={hi,std::max(hi,2.f),lo,std::min(lo,2.f),total,total+2,product,product*2};
+                float ref=op>=16 ? total : values[op%8];
+                same(raw[768*op+64*(i*V::slots+s)+l],rounded<typename V::T>(ref),"axis slot");
+            }
+    return;
+}
+
+template<class T, class L> void check_tile() {
+    using X=rt<T,32,48,L>;
+    constexpr int n=32*48;
+    vector<T> input(n),r(32),c(48);
+    vector<float> data(n);
+    for (int i=0;i<32;++i) r[i]=rounded<T>(1+i%5);
+    for (int j=0;j<48;++j) c[j]=rounded<T>(2+j%7);
+    for (int i=0;i<n;++i) {
+        int m=i/48,j=i%48;
+        data[i]=(i%11==0 ? -1.f : 1.f)*(j==(m*7)%48 ? 4.f : m==(j*5)%32 ? 0.5f : 1.f);
+        input[i]=rounded<T>(data[i]);
+    }
+    buffer<T> a(input), rows(r), cols(c), result(18*768), y(13*n);
+    axes<X><<<1,64>>>(a.matrix(32,48),result.ptr);
+    finish();
+    auto raw=result.read();
+    for (int i=0;i<8;++i) {
+        check_slots<typename X::col_vec>(raw,i,data);
+        check_slots<typename X::row_vec>(raw,i+8,data);
+    }
+    check_slots<rv<T,16,typename X::col_vec_layout>>(raw,16,data,16);
+    check_slots<typename X::row_vec>(raw,17,data,16);
+    affine<X><<<1,64>>>(a.matrix(32,48),rows.matrix(1,32),cols.matrix(1,48),y.matrix(13*32,48));
+    finish();
+    auto out=y.read();
+    for (int i=0;i<n;++i) {
+        float x=data[i], u=expand(r[i/48]), v=expand(c[i%48]);
+        float ref[]={u,v,x+u,x-u,x*u,x/u,x+v,x-v,x*v,x/v,x*u+x,x*x+v,i<n/2?1.f:x+v};
+        for (int j=0;j<13;++j) same(out[j*n+i],rounded<T>(ref[j]),"axis map");
+    }
+    return;
+}
+
+// Keep unrelated maps in separate kernels so their results do not all stay live.
+template<class X, int Group>
+__global__ void maps_kernel(view<typename X::T> input, view<typename X::T> out) {
+    X x,y,z;
+    if constexpr (ducks::rv::all<X>) load(x,input);
+    else load(x,input,{0,0});
+    using C=base_types::constants<typename X::T>;
+    auto scalar=C::one();
+    auto emit=[&](int k) {
+        store(out,y,{k,0});
+        return;
+    };
+    if constexpr (Group==0) {
+        zero(y); emit(0);
+        ones(y); emit(1);
+        pos_infty(y); emit(2);
+        neg_infty(y); emit(3);
+    } else if constexpr (Group==1) {
+        kittens::abs(y,x); emit(4);
+        relu(y,x); emit(5);
+    } else if constexpr (Group==2) {
+        one(z);
+        kittens::max(y,x,z); emit(6);
+    } else if constexpr (Group==3) {
+        kittens::min(y,x,scalar); emit(7);
+    } else if constexpr (Group==4) {
+        one(z);
+        auto pair=base_types::packing<typename X::T>::pack(scalar,C::zero());
+        add(y,x,pair); emit(8);
+        sub(y,x,z); emit(9);
+        mul(y,x,x); emit(10);
+        kittens::div(y,x,scalar); emit(11);
+    } else {
+        zero(z);
+        kittens::exp(y,z); emit(12);
+        kittens::log(y,y); emit(13);
+        kittens::exp2(y,y); emit(14);
+        kittens::log2(y,y); emit(15);
+    }
+    return;
+}
+template<class X> void check_maps(int rows,int cols) {
+    using T=typename X::T;
+    int n=rows*cols;
+    vector<T> data(n);
+    for (int i=0;i<n;++i) data[i]=rounded<T>((i%17-8)*0.25f);
+    buffer<T> in(data), out(vector<T>(16*n,rounded<T>(-123)));
+    maps_kernel<X,0><<<1,64>>>(in.matrix(rows,cols),out.matrix(16*rows,cols));
+    maps_kernel<X,1><<<1,64>>>(in.matrix(rows,cols),out.matrix(16*rows,cols));
+    maps_kernel<X,2><<<1,64>>>(in.matrix(rows,cols),out.matrix(16*rows,cols));
+    maps_kernel<X,3><<<1,64>>>(in.matrix(rows,cols),out.matrix(16*rows,cols));
+    maps_kernel<X,4><<<1,64>>>(in.matrix(rows,cols),out.matrix(16*rows,cols));
+    maps_kernel<X,5><<<1,64>>>(in.matrix(rows,cols),out.matrix(16*rows,cols));
+    finish();
+    auto result=out.read();
+    for (int i=0;i<n;++i) {
+        float a=expand(data[i]);
+        int p=i%2;
+        if constexpr (std::is_same_v<typename X::layout,col_l>) p=(i/cols)%2;
+        float ref[]={0,1,INFINITY,-INFINITY,std::abs(a),std::max(0.f,a),
+                     std::max(a,1.f),std::min(a,1.f),a+(1-p),a-1,a*a,a,1,0,1,0};
+        for (int k=0;k<16;++k) same(result[k*n+i],rounded<T>(ref[k]),"maps");
+    }
+    return;
+}
+template<class T> void test_maps() {
+    check_maps<rv<T,80,naive_l>>(1,80);
+    check_maps<rv<T,80,ortho_l>>(1,80);
+    check_maps<rv<T,80,align_l>>(1,80);
+    check_maps<rt<T,32,48,row_l>>(32,48);
+    check_maps<rt<T,32,48,col_l>>(32,48);
+    check_tile<T,row_l>();
+    check_tile<T,col_l>();
+    return;
+}
+
+template<class T>
+__global__ void rope(view<T> in, view<float> table, view<T> out) {
+    using X=rt_fl<32,64>;
+    rt<T,32,64> part;
+    X a,b,t,u;
+    X::row_vec cs,sn;
+    load(cs,table,{0,0}); load(sn,table,{1,0});
+    load(part,in,{0,0}); copy(a,part);
+    load(part,in,{0,1}); copy(b,part);
+    mul_col(t,a,cs); mul_col(u,b,sn);
+    sub(t,t,u); store(out,t,{0,0});
+    mul_col(t,b,cs);
+    col_map<base_ops::fma_AxCtB>(u,a,t,sn);
+    store(out,u,{0,1});
+    return;
+}
+
+template<class T>
+__global__ void softmax(view<T> input, view<T> out) {
+    rt<T,32,128> raw;
+    rt_fl<32,128> x;
+    decltype(x)::col_vec stats;
+    load(raw,input,{0,0});
+    copy(x,raw);
+    row_max(stats,x);
+    sub_row(x,x,stats);
+    kittens::exp(x,x);
+    row_sum(stats,x);
+    div_row(x,x,stats);
+    store(out,x,{0,0});
+    return;
+}
+
+template<class T, int N, bool Center>
+__global__ void normalize(view<T> x, view<T> residual, view<float> weight, view<T> out) {
+    rv_fl<N> a,b;
+    load(a,x);
+    load(b,residual);
+    add(a,a,b);
+    if constexpr (Center) {
+        float total;
+        sum(total,a);
+        sub(a,a,total/N);
+    }
+    mul(b,a,a);
+    float squares;
+    sum(squares,b);
+    mul(a,a,rsqrtf(squares/N+1e-5f));
+    load(b,weight,{0,0});
+    mul(a,a,b);
+    if constexpr (Center) {
+        load(b,weight,{1,0});
+        add(a,a,b);
+    }
+    store(out,a);
+    return;
+}
+
+template<class T> void validate_chain(const char* name, const vector<T>& result,
+                                      const vector<double>& ref) {
+    // Compare rounded outputs against an independent double precision reference.
+    double max_abs=0;
+    constexpr double tol=std::is_same_v<T,bf16> ? 0.008 :
+                         std::is_same_v<T,half> ? 0.001 : 2e-6;
+    for (size_t i=0;i<ref.size();++i) {
+        double expected=expand(rounded<T>(float(ref[i])));
+        double diff=std::abs(expected-expand(result[i]));
+        max_abs=std::max(max_abs,diff);
+        if (!(diff<=2e-6+tol*std::abs(expected))) {
+            std::cerr<<name<<" i="<<i<<" got="<<expand(result[i])<<" ref="<<expected<<"\n";
+            throw std::runtime_error("wave chain");
+        }
+    }
+    std::cout<<"PASS "<<name<<" n="<<ref.size()<<" max_abs="<<max_abs<<"\n";
+    return;
+}
+
+template<class T, int N> void check_norm() {
+    vector<T> x(N),r(N);
+    vector<float> w(2*N);
+    vector<double> z(N),ref(N);
+    double mean=0;
+    for (int i=0;i<N;++i) {
+        x[i]=rounded<T>(float((i*19)%71-14)/8);
+        r[i]=rounded<T>(float((i*13)%23-11)/16);
+        z[i]=double(expand(x[i]))+expand(r[i]);
+        mean+=z[i]/N;
+        w[i]=float(9+i%13)/16;
+        w[N+i]=float(i%7-3)/8;
+    }
+    buffer<T> a(x), b(r), y(N);
+    buffer<float> weight(w);
+    for (bool center : {false,true}) {
+        if (center) normalize<T,N,true><<<1,64>>>(a.matrix(1,N),b.matrix(1,N),weight.matrix(2,N),y.matrix(1,N));
+        else normalize<T,N,false><<<1,64>>>(a.matrix(1,N),b.matrix(1,N),weight.matrix(2,N),y.matrix(1,N));
+        finish();
+        double variance=0;
+        for (int i=0;i<N;++i) {
+            ref[i]=z[i]-(center ? mean : 0);
+            variance+=ref[i]*ref[i]/N;
+        }
+        for (int i=0;i<N;++i)
+            ref[i]=ref[i]/std::sqrt(variance+1e-5)*w[i]+(center ? w[N+i] : 0);
+        validate_chain(center?"LayerNorm":"RMSNorm",y.read(),ref);
+    }
+    return;
+}
+
+template<class T> void check_chains() {
+    constexpr int n=32*128;
+    std::cout<<(std::is_same_v<T,bf16>?"BF16":std::is_same_v<T,half>?"FP16":"FP32")<<" chains\n";
+    vector<T> input(n);
+    vector<double> ref(n);
+    buffer<T> y(n);
+    if constexpr (!std::is_same_v<T,float>) {
+        vector<float> table(128);
+        for (int i=0;i<64;++i) {
+            table[i]=std::cos(i*0.13);
+            table[64+i]=std::sin(i*0.13);
+        }
+        for (int i=0;i<n;++i) input[i]=rounded<T>(float((i*17)%67-33)/8);
+        buffer<T> x(input);
+        buffer<float> cs(table);
+        rope<<<1,64>>>(x.matrix(32,128),cs.matrix(2,64),y.matrix(32,128));
+        finish();
+        for (int i=0;i<n;++i) {
+            int j=i%64;
+            ref[i]=double(expand(input[i]))*table[j]+
+                   (i%128<64 ? -1 : 1)*double(expand(input[i^64]))*table[64+j];
+        }
+        validate_chain("RoPE",y.read(),ref);
+        check_norm<T,128>();
+        check_norm<T,2048>();
+    }
+    for (int i=0;i<32;++i) {
+        double high=-INFINITY, total=0;
+        for (int j=0;j<128;++j) {
+            float v=(i%3-1)*10000.f+((17*j+3*i)%103-51)*0.5f;
+            input[128*i+j]=rounded<T>(j==i ? -INFINITY : j==127 ? v-1000 : v);
+            high=std::max(high,double(expand(input[128*i+j])));
+        }
+        for (int j=0;j<128;++j) total+=(ref[128*i+j]=std::exp(expand(input[128*i+j])-high));
+        for (int j=0;j<128;++j) ref[128*i+j]/=total;
+    }
+    buffer<T> x(input);
+    softmax<<<1,64>>>(x.matrix(32,128),y.matrix(32,128));
+    finish();
+    validate_chain("Softmax",y.read(),ref);
+    return;
+}
+
+} // namespace wave_ops
+
 int main() try {
+    wave_ops::check_axis<0>();
+    wave_ops::check_axis<1>();
+    wave_ops::check_axis<2>();
+    wave_ops::test_vectors<float>();
+    wave_ops::test_vectors<bf16>();
+    wave_ops::test_vectors<half>();
+    std::cout<<"PASS arithmetic=6 vector_io=27 vector_copy=81 reductions=63 axes=3\n";
+    wave_ops::test_maps<float>();
+    wave_ops::test_maps<bf16>();
+    wave_ops::test_maps<half>();
+    std::cout<<"PASS maps=15 tile_axes=6\n";
+    wave_ops::check_chains<bf16>();
+    wave_ops::check_chains<half>();
+    wave_ops::check_chains<float>();
     test_tile_ops();
 #ifdef KITTENS_GFX936
     test_exchange();

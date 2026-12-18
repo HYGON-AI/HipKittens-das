@@ -55,6 +55,31 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 
 三个参数均为同卡、连续的二维张量，必须同为 `torch.bfloat16` 或同为 `torch.float16`，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
 
+## Wave64 寄存器与共享向量
+
+从 [kittens.cuh](include/kittens.cuh) 包含 [寄存器向量](include/hcu/types/register/rv.cuh) 和 [共享向量](include/hcu/types/shared/sv.cuh)。支持 BF16、FP16、FP32，长度为 16 的正倍数。同一 wave 的 64 个 lane 须共同参与布局转换和归约。共享向量的生产者和消费者之间由调用方同步。
+
+| 布局 | lane 持有的逻辑下标 | 写回者 |
+|---|---|---|
+| `naive_l` | `64*i + lane`，尾段跳过越界位置 | 全部有效 lane |
+| `ortho_l` | `16*i + lane%16` | `lane < 16` |
+| `align_l` | `16*i + 4*(lane/16) + s`，`s=0..3` | `lane%16 == 0` |
+
+[逐元素运算](include/hcu/ops/warp/register/vec/maps.cuh) 升至 FP32 计算，写回低精度时按最近偶数舍入。`max` 和 `min` 传播 NaN，异号零分别取正零和负零。[向量归约](include/hcu/ops/warp/register/vec/reductions.cuh) 忽略无效槽，结果广播到全 wave。[按行或列归约](include/hcu/ops/warp/register/tile/reductions.cuh) 支持覆盖或合入第三个参数，FP32 累加后转为目标类型。下面的示例对已加载的 tile 逐行减去最大值。
+
+```cpp
+using namespace kittens;
+using X = rt_fl<32, 48, row_l>;
+__device__ inline void center_rows(X& x) {
+    X::col_vec peak;  // 每行一个值，长度 32
+    row_max(peak, x);
+    sub_row(x, x, peak);
+    return;
+}
+```
+
+`load<Axis>` / `store<Axis>` 的 tile 行轴可选 0、1、2，默认 2，列轴固定为 3。向量坐标只按长度缩放最后一维。单 wave RoPE、Softmax、RMSNorm 和 LayerNorm 示例位于 [wave 单测](tests/unit/hcu/wave.cpp)，当前 Python 模块只提供 GEMM。
+
 ## C++ 接口与派发
 
 通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。寄存器 tile 的行列维度须为 16 的正倍数。`mma_AB`、`mma_ABt`、`mma_AtB`、`mma_AtBt` 接受同类型 BF16 或 FP16 输入，依次要求左右布局为行/列、行/行、列/列、列/行。累加器与结果均为 FP32 列布局，支持非零初值和原位累加。

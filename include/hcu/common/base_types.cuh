@@ -83,5 +83,34 @@ template<> struct convertor<bf16, half> : via_fp32<bf16,half,float> {};
 template<> struct convertor<half, bf16> : via_fp32<half,bf16,float> {};
 template<> struct convertor<bf16_2, half_2> : via_fp32<bf16_2,half_2,float2> {};
 template<> struct convertor<half_2, bf16_2> : via_fp32<half_2,bf16_2,float2> {};
+
+template<class S, class P>
+struct pair_traits {
+    using unpacked_type = S;
+    using packed_type = P;
+    __host__ __device__ static P pack(S x) { return {x,x}; }
+    __host__ __device__ static P pack(S x, S y) { return {x,y}; }
+};
+template<class T> struct packing;
+template<> struct packing<bf16> : pair_traits<bf16,bf16_2> {};
+template<> struct packing<bf16_2> : packing<bf16> {};
+template<> struct packing<half> : pair_traits<half,half_2> {};
+template<> struct packing<half_2> : packing<half> {};
+template<> struct packing<float> : pair_traits<float,float2> {};
+template<> struct packing<float2> : packing<float> {};
+
+template<class T>
+struct constants {
+    using S = typename packing<T>::unpacked_type;
+    __host__ __device__ static T make(float x) {
+        S v = convertor<S,float>::convert(x);
+        if constexpr (std::is_same_v<T,S>) return v;
+        else return packing<T>::pack(v);
+    }
+    __host__ __device__ static T zero() { return make(0.f); }
+    __host__ __device__ static T one() { return make(1.f); }
+    __host__ __device__ static T pos_infty() { return make(__builtin_inff()); }
+    __host__ __device__ static T neg_infty() { return make(-__builtin_inff()); }
+};
 } // namespace base_types
 } // namespace kittens
