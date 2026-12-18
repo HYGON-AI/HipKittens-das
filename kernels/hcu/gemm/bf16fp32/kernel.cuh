@@ -110,6 +110,17 @@ inline void launch(matrix a, matrix bt, matrix out, hipStream_t stream) {
         HK_CHECK(hipGetLastError());
         return;
     }
+    if (a.rows()%256==0 && bt.rows()%128==0 && a.cols()>=1024) {
+        const int grid = (a.rows()/256)*(bt.rows()/128);
+        // Avoid a sparse last batch. Both targets benefit from at least
+        // 128 blocks on average per batch of up to 144 (two per gfx938 CU).
+        if (grid>=128*tile_count(grid,144) && G::aligned(a,0) && G::aligned(bt,0) &&
+            fits_i32_elements(a) && fits_i32_elements(bt)) {
+            gemm_large_256x128<4><<<grid,512,0,stream>>>(a,bt,out);
+            HK_CHECK(hipGetLastError());
+            return;
+        }
+    }
 #ifdef KITTENS_GFX938
     // A 32 KiB block permits at most two groups per CU on gfx938.
     // Keep the four-wave kernel for partial large tiles and short grids.

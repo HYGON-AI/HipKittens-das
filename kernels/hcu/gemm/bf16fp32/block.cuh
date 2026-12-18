@@ -3,6 +3,7 @@
 
 #pragma once
 #include "kittens.cuh"
+#include <climits>
 
 namespace hk_gemm {
 using namespace kittens;
@@ -61,6 +62,32 @@ template<int R, int BK=32>
 __device__ inline void fragment(rt_bf<R,32>& dst, const panel* src, int wave) {
     constexpr int per_panel = 64/R;
     load(dst,subtile_inplace<R,32>(src[wave/per_panel],{wave%per_panel,0}));
+    return;
+}
+
+// The panel XOR uses row bits 3:1, so the same offset repeats every 16 rows.
+__device__ inline void read16(rt_bf<64,16>& dst, const panel& src, int half) {
+    static_assert(panel::rows == 64 && panel::cols == 32 && panel::index(512) == 512);
+    const int j = (laneid()%16)*32+half*16+(laneid()/16)*4;
+    const int start = panel::index(j);
+#pragma unroll
+    for (int i=0; i<4; ++i)
+        __builtin_memcpy(dst.tiles[i][0].data,
+                         __builtin_assume_aligned(src.data+start+i*512,8),8);
+    return;
+}
+
+// Four threads fetch one K32 row. The host bounds the element offsets.
+template<int Rows>
+__device__ inline void fetch_256x128(operand<Rows,8,true>& op, matrix src, int block, int k) {
+    static_assert(Rows==256 || Rows==128);
+    const int id = threadIdx.x, j = (id%4)*8;
+#pragma unroll
+    for (int b=0; b<Rows/128; ++b) {
+        const int row = block*Rows+b*128+id/4;
+        const int pos = row*src.cols()+j+k;
+        __builtin_memcpy(op.data[b].values,__builtin_assume_aligned(src.raw_ptr+pos,16),16);
+    }
     return;
 }
 } // namespace detail
@@ -199,6 +226,67 @@ __global__ __launch_bounds__(512) void gemm_large_bk64(matrix a, matrix bt, matr
 #ifdef KITTENS_GFX936
     arch::schedule_boundary();
     rt_fl<32,64,col_l> dst;
+    kittens::detail::convert_layout(dst,acc);
+    store(out,dst,{bm*4+row,bn*2+col});
+#else
+    store(out,acc,{bm*4+row,bn*2+col});
+#endif
+    return;
+}
+
+inline bool fits_i32_elements(matrix x) {
+    return int64_t(x.rows()) * int64_t(x.cols()) <= INT_MAX;
+}
+
+// Eight waves share six 64x32 panels in a single 24 KiB LDS buffer.
+template<int Group>
+__global__ __launch_bounds__(512) void gemm_large_256x128(matrix a, matrix bt, matrix out) {
+    const int w = __builtin_amdgcn_readfirstlane(warpid());
+    const int row = w/2, col = w%2;
+    const auto [bm,bn] = raster<Group>(blockIdx.x,out.rows()/256,out.cols()/128);
+    __shared__ detail::panel as[4], bs[2];
+    detail::operand<256,8,true> next_a;
+    detail::operand<128,8,true> next_b;
+    rt_fl<64,64,kittens::detail::acc_layout> acc;
+    zero(acc);
+    auto prefetch = [&](int k) {
+        detail::fetch_256x128(next_a,a,bm,k);
+        detail::fetch_256x128(next_b,bt,bn,k);
+    };
+    auto commit = [&]() {
+        next_a.commit(as);
+        next_b.commit(bs);
+    };
+    auto consume = [&]() {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            rt_bf<64,16> x, y;
+            detail::read16(x,as[row],h);
+            detail::read16(y,bs[col],h);
+#ifdef KITTENS_GFX936
+            kittens::detail::mma_accumulate(acc,x,y,acc);
+#else
+            mma_ABt(acc,x,y,acc);
+#endif
+            if (h==0) arch::schedule_boundary();
+        }
+    };
+    prefetch(0);
+    commit();
+    __syncthreads();
+    for (int t=1; t<a.cols()/32; ++t) {
+        prefetch(t*32);
+        arch::schedule_boundary();
+        consume();
+        arch::schedule_boundary();
+        __syncthreads(); // Retire all reads before reusing the panels.
+        commit();
+        __syncthreads(); // Publish the next K32 tile to all eight waves.
+    }
+    consume();
+#ifdef KITTENS_GFX936
+    arch::schedule_boundary();
+    rt_fl<64,64,col_l> dst;
     kittens::detail::convert_layout(dst,acc);
     store(out,dst,{bm*4+row,bn*2+col});
 #else
