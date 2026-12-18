@@ -60,6 +60,13 @@ struct register_rows {
     using T = T_;
     using layout = L;
     static constexpr int rows = R, cols = C, height = R/16, width = C/16;
+    using row_vec_layout = typename rt_base<T,L>::row_vec_layout;
+    using col_vec_layout = typename rt_base<T,L>::col_vec_layout;
+    using row_vec = rv<T,cols,row_vec_layout>;
+    using col_vec = rv<T,rows,col_vec_layout>;
+    static constexpr int packed_per_tile = 2;
+    using dtype = typename rt_base<T,L>::dtype;
+    using T2 = dtype;
     Fragment (*tiles)[width];
 };
 } // namespace detail

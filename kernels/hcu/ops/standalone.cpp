@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+#include "kernels/hcu/rotary/kernel.cuh"
+#include "kernels/hcu/softmax/kernel.cuh"
+#include "kernels/hcu/layernorm/kernel.cuh"
+#include "tests/common/test.hpp"
+#include <cstring>
+
+namespace {
+using namespace test;
+using namespace hk_ops;
+int passed=0, rejected=0;
+
+template<class T>
+T quant(float f) {
+    if constexpr (std::is_same_v<T,bf16>) return quantize(f);
+    else return std::bit_cast<T>(fp16_reference_bits(f));
+}
+
+template<class T>
+void compare(const buffer<T>& output, int pad, const vector<double>& gold, bool exact=false) {
+    auto y=output.read();
+    for (size_t i=0; i<y.size(); ++i) {
+        bool guard=i<size_t(pad) || i-pad>=gold.size();
+        T target=quant<T>(guard ? -123.f : float(gold[i-pad]));
+        if (std::bit_cast<uint16_t>(y[i])==std::bit_cast<uint16_t>(target)) continue;
+        float value=expand(y[i]), ref=expand(target);
+        if (!guard && !exact) {
+            if (std::isnan(ref) && std::isnan(value)) continue;
+            float tol=std::is_same_v<T,bf16> ? 0.009f : 0.0012f;
+            if (std::abs(value-ref)<=1e-5f+tol*std::abs(ref)) continue;
+        }
+        std::cerr<<"index="<<i<<" expected="<<ref<<" got="<<value<<"\n";
+        throw std::runtime_error("output or sentinel mismatch");
+    }
+    return;
+}
+
+template<class T>
+void check(int d, int pad, hipStream_t st) {
+    using V=tensor<T>;
+    constexpr int rows=17;
+    int n=rows*d;
+    vector<T> data(n),res(n),w(d),b(d);
+    vector<double> gold(n),added(n);
+    for (int i=0; i<n; ++i) {
+        data[i]=quant<T>(i<d ? 2.f : (i%47-23)*0.125f);
+        res[i]=quant<T>((i%13-6)*0.03f);
+        added[i]=expand(quant<T>(expand(data[i])+expand(res[i])));
+    }
+    for (int i=0; i<d; ++i) {
+        w[i]=quant<T>(1+i%5*0.125f);
+        b[i]=quant<T>(i%3*0.125f);
+    }
+    vector<T> blank(n+pad+17,quant<T>(-123));
+    std::fill_n(blank.begin()+pad,n,quant<T>(NAN));
+    buffer<T> x(data),r(res),weight(w),bias(b);
+    V a{x.ptr,{rows,d}}, skip{r.ptr,{rows,d}}, scale{weight.ptr,{d}}, shift{bias.ptr,{d}};
+    for (bool center : {false,true}) for (int mode=0; mode<3; ++mode) {
+        buffer<T> y(blank), z(blank);
+        V out{y.ptr+pad,{rows,d}}, sum{z.ptr+pad,{rows,d}};
+        V residual=mode ? skip : V{}, saved=mode==2 ? sum : V{};
+        constexpr float eps=0.0001f;
+        if (center) layernorm::launch(a,scale,shift,out,eps,residual,saved,st);
+        else rmsnorm::launch(a,scale,out,eps,residual,saved,st);
+        HK_CHECK(hipStreamSynchronize(st));
+        for (int j=0; j<n; j+=d) {
+            double mean=0, var=0;
+            for (int i=j; i<j+d; ++i) {
+                gold[i]=mode ? added[i] : expand(data[i]);
+                if (center) mean+=gold[i]/d;
+            }
+            for (int i=j; i<j+d; ++i) {
+                gold[i]-=mean;
+                var+=gold[i]*gold[i]/d;
+            }
+            for (int i=0; i<d; ++i)
+                gold[j+i]=gold[j+i]/std::sqrt(var+eps)*expand(w[i])+(center?expand(b[i]):0.f);
+        }
+        compare(y,pad,gold);
+        if (mode==2) compare(z,pad,added,true);
+        ++passed;
+    }
+    if (d<=4096) {
+        buffer<T> y(blank);
+        softmax::launch(a,V{y.ptr+pad,{rows,d}},st);
+        HK_CHECK(hipStreamSynchronize(st));
+        for (int j=0; j<n; j+=d) {
+            double total=0;
+            for (int i=j; i<j+d; ++i) total+=(gold[i]=std::exp(double(expand(data[i]))));
+            for (int i=j; i<j+d; ++i) gold[i]/=total;
+        }
+        compare(y,pad,gold);
+        ++passed;
+    }
+    if (d<=256) for (int h : {d/2,d/2-3}) {
+        buffer<T> y(blank);
+        V table{r.ptr,{rows,h}};
+        rotary::launch(V{x.ptr,{1,1,rows,d}},table,table,V{y.ptr+pad,{1,1,rows,d}},st);
+        HK_CHECK(hipStreamSynchronize(st));
+        for (int i=0; i<n; ++i) {
+            int k=i%d;
+            double x0=expand(data[i]), coeff=expand(res[(i/d)*h+k%h]);
+            gold[i]=k<h ? x0*coeff-expand(data[i+h])*coeff :
+                    k<2*h ? x0*coeff+expand(data[i-h])*coeff : x0;
+        }
+        compare(y,pad,gold,true);
+        ++passed;
+    }
+    return;
+}
+
+template<class T>
+void invalid() {
+    using V=tensor<T>;
+    vector<T> guard(512,quant<T>(-123));
+    buffer<T> dst(guard), input(guard);
+    V x{input.ptr,{2,128}}, y{dst.ptr+17,{2,128}}, w{input.ptr,{128}};
+    auto reject=[&](auto f) {
+        bool caught=false;
+        try { f(); } catch (const std::invalid_argument&) { caught=true; }
+        if (!caught || std::memcmp(guard.data(),dst.read().data(),guard.size()*sizeof(T)) ||
+            std::memcmp(guard.data(),input.read().data(),guard.size()*sizeof(T)))
+            throw std::runtime_error("invalid input accepted or storage modified");
+        ++rejected;
+        return;
+    };
+    reject([&]{ softmax::launch(x,V{}); });
+    reject([&]{ softmax::launch(x,x); });
+    reject([&]{ softmax::launch(x,V{input.ptr+1,{2,128}}); });
+    reject([&]{ softmax::launch(x,V{dst.ptr,{128,2}}); });
+    reject([&]{ softmax::launch(x,V{nullptr,{2,128}}); });
+    reject([&]{ (void)V{dst.ptr,{0,16}}; });
+    reject([&]{ (void)V{dst.ptr,{2,128},{129,1}}; });
+    reject([&]{ rmsnorm::launch(x,w,y,0); });
+    reject([&]{ rmsnorm::launch(x,w,y,NAN); });
+    reject([&]{ rmsnorm::launch(x,w,y,1e-5f,V{},y); });
+    reject([&]{ layernorm::launch(x,w,w,y,1e-5f,x,V{dst.ptr+18,{2,128}}); });
+    reject([&]{ rotary::launch(x,w,w,y); });
+    return;
+}
+} // namespace
+
+int main() try {
+    hipStream_t st;
+    HK_CHECK(hipStreamCreateWithFlags(&st,hipStreamNonBlocking));
+    for (int pad : {24,17}) for (int d : {16,64,128,256,512,1024,2048,4096,8192}) {
+        check<bf16>(d,pad,pad==17 ? st : nullptr);
+        check<half>(d,pad,pad==17 ? st : nullptr);
+    }
+    invalid<bf16>();
+    invalid<half>();
+    HK_CHECK(hipStreamDestroy(st));
+    std::cout<<"PASS ops="<<passed<<" rejected="<<rejected<<"\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr<<e.what()<<"\n";
+    return 1;
+}

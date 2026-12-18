@@ -13,9 +13,19 @@ template<class L> struct transpose;
 template<> struct transpose<row> { using type = col; };
 template<> struct transpose<col> { using type = row; };
 } // namespace rt_layout
+namespace rv_layout {
+struct naive {};
+struct ortho {};
+struct align {};
+template<class L> concept all = std::is_same_v<L,naive> || std::is_same_v<L,ortho> ||
+                                std::is_same_v<L,align>;
+} // namespace rv_layout
 namespace st_layout { struct row {}; }
 struct default_type {};
 } // namespace ducks
+using naive_l = ducks::rv_layout::naive;
+using ortho_l = ducks::rv_layout::ortho;
+using align_l = ducks::rv_layout::align;
 using row_l = ducks::rt_layout::row;
 using col_l = ducks::rt_layout::col;
 namespace detail {
@@ -33,11 +43,19 @@ struct coord {
     __host__ __device__ coord(int col=0) : coord(0,0,0,col) {}
     template<class Other>
     __host__ __device__ coord(const coord<Other>& i) : coord(i.b,i.d,i.r,i.c) {}
-    template<int RowAxis=2, int ColAxis=3>
+    static constexpr bool vector_unit = requires { Base::length; };
+    template<int RowAxis=(vector_unit ? -1 : 2), int ColAxis=3>
     __host__ __device__ coord<ducks::default_type> unit_coord() const {
-        static_assert(RowAxis==2 && ColAxis==3, "GEMM uses axes 2 and 3");
+        static_assert(ColAxis==3 && RowAxis>=-1 && RowAxis<=2, "Invalid coordinate axes");
         if constexpr (std::is_same_v<Base, ducks::default_type>) return *this;
-        else return {b, d, r * Base::rows, c * Base::cols};
+        else if constexpr (vector_unit) {
+            static_assert(RowAxis==-1, "Invalid vector axis");
+            return {b, d, r, c * Base::length};
+        } else {
+            static_assert(RowAxis>=0, "Invalid tile axis");
+            return {RowAxis==0 ? b*Base::rows : b, RowAxis==1 ? d*Base::rows : d,
+                    RowAxis==2 ? r*Base::rows : r, c*Base::cols};
+        }
     }
 };
 } // namespace kittens

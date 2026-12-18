@@ -11,6 +11,11 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
+for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel; do
+    echo "#include \"kernels/hcu/$header.cuh\"" > "$out/one.cpp"
+    "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
+    echo "PASS independent $header"
+done
 for dtype in bf16fp32 fp16fp32; do
     echo "#include \"kernels/hcu/gemm/$dtype/kernel.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
@@ -21,6 +26,11 @@ echo "PASS both GEMM include orders"
 tags=(BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
       BAD_FLOAT_MMA BAD_TRANSPOSE BAD_SLICE
       BAD_AB_LAYOUT BAD_AB_K BAD_ABt_LAYOUT BAD_ABt_K BAD_AtB_LAYOUT BAD_AtB_K BAD_AtBt_LAYOUT BAD_AtBt_K
+      BAD_RV BAD_SV BAD_AXIS BAD_STORE_AXIS
+      BAD_ROW_MAX_LAYOUT BAD_ROW_MAX_LENGTH BAD_ROW_MAX_DTYPE
+      BAD_COL_MAX_LAYOUT BAD_COL_MAX_LENGTH BAD_COL_MAX_DTYPE
+      BAD_SUB_ROW_LAYOUT BAD_SUB_ROW_LENGTH BAD_SUB_ROW_DTYPE
+      BAD_SUB_COL_LAYOUT BAD_SUB_COL_LENGTH BAD_SUB_COL_DTYPE
       BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
 if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
 for tag in "${tags[@]}"; do
@@ -32,6 +42,12 @@ for tag in "${tags[@]}"; do
         BAD_ABt_*) expected="no matching function for call to 'mma_ABt'" ;;
         BAD_AtB_*) expected="no matching function for call to 'mma_AtB'" ;;
         BAD_AtBt_*) expected="no matching function for call to 'mma_AtBt'" ;;
+        BAD_RV|BAD_SV) expected='Invalid vector length' ;;
+        BAD_AXIS|BAD_STORE_AXIS) expected='Invalid tile axis' ;;
+        BAD_ROW_MAX_*|BAD_COL_MAX_*|BAD_SUB_ROW_*|BAD_SUB_COL_*)
+            op=${tag#BAD_}
+            op=${op%_*}
+            expected="no matching function for call to '${op,,}'" ;;
         BAD_TRANSPOSE) expected="In-place transpose requires a square tile" ;;
         BAD_SLICE) expected="Invalid register row slice" ;;
         BAD_NATIVE_STORE) expected="Convert native MMAC layout" ;;

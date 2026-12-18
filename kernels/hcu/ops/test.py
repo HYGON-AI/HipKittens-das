@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+"""Device contracts and numerical regressions for the separate wave64 extension."""
+import math
+
+import torch
+import torch.nn.functional as F
+from tk_ops import dispatch_layernorm as layer, dispatch_rmsnorm as rms
+from tk_ops import dispatch_rotary as rope, dispatch_softmax as softmax
+
+
+class Guard:
+    def __init__(self, shape, dtype, pad):
+        self.buf = torch.full((math.prod(shape) + pad + 17,), -123, dtype=dtype, device="cuda")
+        self.value = self.buf[pad:-17].view(shape)
+        self.value.fill_(float("nan"))
+        self.pad = pad
+
+    def check(self, ref, exact=False):
+        assert (self.buf[:self.pad] == -123).all() and (self.buf[-17:] == -123).all()
+        if exact:
+            assert torch.equal(self.value.view(torch.int16), ref.view(torch.int16))
+        else:
+            half = self.value.dtype == torch.float16
+            torch.testing.assert_close(self.value, ref.to(self.value.dtype), equal_nan=True,
+                                       atol=1e-4 if half else 1e-3, rtol=0.002 if half else 0.016)
+
+
+def sample(shape, dtype, pad):
+    return torch.randn(math.prod(shape) + pad, device="cuda", dtype=dtype)[pad:].view(shape)
+
+
+def rotations(dtype, pad):
+    count = 0
+    for n in (1, 17, 33):
+        for d in (64, 128, 256):
+            for h in (d // 2, d // 4, 7):
+                shape = (2, 3, n, d)
+                x = sample(shape, dtype, pad)
+                cos, sin = [sample((n + 3, h), dtype, pad) for _ in range(2)]
+                out = Guard(shape, dtype, pad)
+                if 2 * h < d:
+                    x.view(torch.int16)[..., -1] = 0x7f81
+                rope(x, cos, sin, out.value)
+                a, b = x[..., :h].float(), x[..., h:2*h].float()
+                c, s = cos[:n].float(), sin[:n].float()
+                out.check(torch.cat((a*c-b*s, b*c+a*s, x[..., 2*h:].float()), -1))
+                assert torch.equal(out.value.view(torch.int16)[..., 2*h:], x.view(torch.int16)[..., 2*h:])
+                count += 1
+    return count
+
+
+def probabilities(dtype, pad):
+    sizes = (16, 32, 48, 64, 80, 96, 128, 144, 256, 512, 528, 1024, 1040, 2048, 2064, 4096)
+    for d in sizes:
+        x = sample((19, d), dtype, pad)
+        x[0] += 10000
+        x[1] -= 10000
+        x[2, 1::2] = -torch.inf
+        x[3] = -torch.inf
+        x[3, -1] = 1
+        x[4] = -torch.inf
+        x[5, 0] = torch.inf
+        x[6, 0] = torch.nan
+        y = Guard(x.shape, dtype, pad)
+        softmax(x, y.value)
+        ref = torch.softmax(x.float(), -1)
+        y.check(ref)
+        assert y.value[4].isnan().all() and y.value[3, -1] == 1
+        valid = y.value[ref.isfinite().all(-1)].float()
+        assert (valid >= 0).all()
+        assert (valid.sum(-1) - 1).abs().max() < (0.004 if dtype == torch.bfloat16 else 0.0006)
+    return len(sizes)
+
+
+def normalization(dtype, pad):
+    count = 0
+    for d in (16, 48, 128, 144, 256, 512, 768, 1024, 1536, 2048, 2064, 4096, 4112, 8192):
+        x = sample((3, 7, d), dtype, pad)
+        r = sample(x.shape, dtype, pad)
+        x[0, 0] = 3
+        x[0, 1] = 0
+        x[0, 2] = 60000
+        x[0, 2, 1::2] *= -1
+        r[0, :3] = 0
+        w, b = [sample((d,), dtype, pad) for _ in range(2)]
+        eps = 0.0003
+        for center in (False, True):
+            saved = None
+            for mode in (0, 1, 2):
+                residual = r if mode else None
+                z = Guard(x.shape, dtype, pad) if mode == 2 else None
+                y = Guard(x.shape, dtype, pad)
+                args = (y.value, eps, residual, z.value if z else None)
+                v = (x.float() + r.float()).to(dtype) if mode else x
+                if center:
+                    layer(x, w, b, *args)
+                    ref = F.layer_norm(v.float(), (d,), w.float(), b.float(), eps)
+                else:
+                    rms(x, w, *args)
+                    ref = F.rms_norm(v.float(), (d,), w.float(), eps)
+                y.check(ref)
+                assert y.value.isfinite().all()
+                if mode == 1:
+                    saved = y.value
+                elif z:
+                    z.check(v, exact=True)
+                    assert torch.equal(saved.view(torch.int16), y.value.view(torch.int16))
+                count += 1
+    return count
+
+
+def invalid(dtype, cross):
+    x = sample((2, 3, 17, 128), dtype, 17)
+    out = Guard(x.shape, dtype, 17)
+    y = out.value
+    w = sample((128,), dtype, 0)
+    c = sample((17, 64), dtype, 0)
+    other = torch.bfloat16 if dtype == torch.float16 else torch.float16
+    storage = sample((x.numel()+1,), dtype, 0)
+    left, right = storage[:-1].view_as(x), storage[1:].view_as(x)
+    calls = [
+        (softmax, None, y), (softmax, x.cpu(), y), (softmax, x.float(), y),
+        (softmax, x, y.to(other)), (softmax, x, y.flatten()), (softmax, x.transpose(0, 1), y),
+        (softmax, x, y.transpose(0, 1)), (softmax, x, x), (softmax, left, right),
+        (softmax, x[:0], y[:0]), (softmax, w, w.clone()),
+        (rope, x, c[:-1], c[:-1], y), (rope, x, c, c[:-1], y),
+        (rope, x, c[:, :0], c[:, :0], y), (rope, x, c, c.float(), y), (rope, x, c, c, x),
+        (rope, x, w.expand(17, 128).contiguous(), w.expand(17, 128).contiguous(), y),
+        (rms, x, w[:-1], y), (rms, x, w.to(other), y), (rms, x, w, y, 1e-5, None, x),
+        (rms, x, w, y, 1e-5, x[0]), (layer, x, w, w[:-1], y), (layer, x, w, None, y),
+        (layer, x, w, w, y, 1e-5, x, x), (layer, x, w, w, left, 1e-5, x, right),
+        (layer, x, w, w, y, 1e-5, x.to(other)), (layer, x, w, w, y, 1e-5, x, y),
+    ]
+    for d in (15, 4112, 8208):
+        bad = sample((2, d), dtype, 0)
+        calls.append((softmax, bad, bad.clone()))
+        if d != 4112:
+            calls.append((rms, bad, bad[0], bad.clone()))
+    for d in (17, 272):
+        bad = sample((1, 1, 17, d), dtype, 0)
+        calls.append((rope, bad, c[:, :8].contiguous(), c[:, :8].contiguous(), bad.clone()))
+    for eps in (0, -1, math.inf, math.nan):
+        calls.extend(((rms, x, w, y, eps), (layer, x, w, w, y, eps)))
+    if cross:
+        calls.extend(((softmax, x, y.to("cuda:1")), (layer, x, w, w.to("cuda:1"), y)))
+    for fn, *args in calls:
+        tensors = [out.buf, storage] + [v for v in args if isinstance(v, torch.Tensor)]
+        copies = [v.clone() for v in tensors]
+        device = torch.cuda.current_device()
+        try:
+            fn(*args)
+        except (ValueError, RuntimeError, TypeError):
+            pass
+        else:
+            raise AssertionError(f"{fn.__name__} accepted invalid arguments")
+        assert device == torch.cuda.current_device()
+        for v, before in zip(tensors, copies):
+            assert torch.equal(v.view(torch.int16), before.view(torch.int16))
+    return len(calls)
+
+
+def repeat(dtype):
+    # Independently offset the outputs to exercise dispatch on mixed alignment.
+    x = sample((1, 3, 17, 2048), dtype, 24)
+    r = sample(x.shape, dtype, 24)
+    w = sample((2048,), dtype, 24)
+    c = sample((17, 64), dtype, 24)
+    small = x[..., :128].contiguous()
+    outs = [Guard(t.shape, dtype, 17) for t in (small, x, x, x, x)]
+    first = []
+    for iteration in range(10):
+        a, b, d, e, f = [g.value.fill_(float("nan")) for g in outs]
+        rope(small, c, c, a)
+        softmax(x, b)
+        rms(x, w, d, residual=r)
+        layer(x, w, w, e, residual=r, out_resid=f)
+        if iteration == 0:
+            first = [g.value.clone() for g in outs]
+            assert all(t.isfinite().all() for t in first)
+        for g, ref in zip(outs, first):
+            g.check(ref, exact=True)
+
+
+def streams(cross):
+    # Keep two non-default streams active on each device. Call from device 0
+    # even for tensors on device 1 and retain all buffers until completion.
+    saved = [torch.cuda.current_stream(i) for i in range(1 + cross)]
+    pending = []
+    try:
+        for j in range(2):
+            for i in range(1 + cross):
+                st = torch.cuda.Stream(device=i)
+                torch.cuda.set_stream(st)
+                with torch.cuda.device(i):
+                    t = torch.float16 if j else torch.bfloat16
+                    x, r = [sample((1, 2, 33, 128), t, 0) for _ in range(2)]
+                    w = sample((128,), t, 0)
+                    c = sample((33, 64), t, 0)
+                    y = [torch.empty_like(x) for _ in range(4)]
+                torch.cuda.set_device(0)
+                rope(x, c, c, y[0])
+                softmax(x, y[1])
+                rms(x, w, y[2], residual=r)
+                layer(x, w, w, y[3])
+                assert torch.cuda.current_device() == 0 and torch.cuda.current_stream(i) == st
+                if i:
+                    try:
+                        rms(x, w, y[2], -1)
+                    except ValueError:
+                        assert torch.cuda.current_device() == 0
+                    else:
+                        raise AssertionError("invalid eps")
+                pending.append((st, x, r, w, c, y))
+        for st, x, r, w, c, y in pending:
+            st.synchronize()
+            l, h = x.float().chunk(2, -1)
+            refs = [torch.cat(((l-h)*c.float(), (h+l)*c.float()), -1),
+                    torch.softmax(x.float(), -1),
+                    F.rms_norm((x+r).float(), (128,), w.float(), 1e-5),
+                    F.layer_norm(x.float(), (128,), w.float(), w.float(), 1e-5)]
+            for actual, ref in zip(y, refs):
+                torch.testing.assert_close(actual, ref.to(x.dtype), rtol=0.016, atol=0.001)
+    finally:
+        for st in saved:
+            torch.cuda.set_stream(st)
+        torch.cuda.set_device(0)
+    return len(pending)
+
+
+if __name__ == "__main__":
+    torch.manual_seed(17)
+    torch.cuda.set_device(0)
+    multi = torch.cuda.device_count() >= 2
+    for dt in (torch.float16, torch.bfloat16):
+        repeat(dt)
+        counts = [sum(fn(dt, pad) for pad in (24, 17))
+                  for fn in (rotations, probabilities, normalization)]
+        print("PASS", dt, "repeat=10 rotary softmax norm", counts, "rejected", invalid(dt, multi))
+    print("PASS ops streams", streams(multi), "multi_device", multi)
