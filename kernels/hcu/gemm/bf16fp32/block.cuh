@@ -90,6 +90,80 @@ __device__ inline void fetch_256x128(operand<Rows,8,true>& op, matrix src, int b
     }
     return;
 }
+
+#ifdef KITTENS_GFX938
+// Adjacent slots hold two rows of the same column. Keep the original stores.
+__device__ inline void direct_pk(matrix out, const rt_fl<32,32,col_l>& acc,
+                                 coord<rt_fl<32,32,col_l>> index) {
+    const auto p = index.unit_coord();
+    const int row = p.r+4*(laneid()/16), col = p.c+laneid()%16;
+#pragma unroll
+    for (int i=0; i<2; ++i)
+#pragma unroll
+        for (int j=0; j<2; ++j) {
+            const auto& f = acc.tiles[i][j];
+#pragma unroll
+            for (int s=0; s<4; s+=2) {
+                const uint32_t u = arch::bf16_pair_bits(f.slot(s),f.slot(s+1));
+                const uint16_t lo = uint16_t(u), hi = uint16_t(u>>16);
+                const int r = row+16*i+s, c = col+16*j;
+                __builtin_memcpy(&out[{r,c}],&lo,2);
+                __builtin_memcpy(&out[{r+1,c}],&hi,2);
+            }
+        }
+    return;
+}
+
+// XOR the row into the bank selection, preserving each four-word vector.
+__device__ inline int index32(int r, int word) {
+    return 32*r+(word ^ (((r>>2)&1)*8) ^ ((r&1)*16));
+}
+
+template<int R, class A>
+__device__ inline void lds_pk(matrix out, const rt_fl<R,64,col_l>& acc,
+                              coord<rt_fl<R,64,col_l>> index, A& as) {
+    static_assert(sizeof(A)>=8*2048);
+    __syncthreads(); // Retire all operand reads before reusing the A panels.
+    // Each wave owns one 16x64 BF16 band. Only intra-wave waits remain.
+    auto* scratch = reinterpret_cast<uint32_t*>(&as)+warpid()*512;
+    const auto base = index.unit_coord();
+    const int id = laneid(), q = id/16, c = id%16;
+#pragma unroll
+    for (int i=0; i<R/16; ++i) {
+        uint32_t pairs[4][2];
+#pragma unroll
+        for (int j=0; j<4; ++j) {
+            const auto& f = acc.tiles[i][j];
+#pragma unroll
+            for (int s=0; s<2; ++s)
+                pairs[j][s] = arch::bf16_pair_bits(f.slot(2*s),f.slot(2*s+1));
+        }
+        arch::schedule_boundary(); // Encode the band before the first DPP.
+#pragma unroll
+        for (int j=0; j<4; ++j)
+#pragma unroll
+            for (int s=0; s<2; ++s) {
+                // Even and odd lanes each assemble two columns of their own row.
+                const uint32_t u = pairs[j][s], v = arch::swap_neighbor_lanes(u);
+                const uint32_t own = (c&1) ? (u&0xffff0000u) : (u&0xffffu);
+                const uint32_t pair = own | ((c&1) ? (v>>16) : (v<<16));
+                const int r = 4*q+2*s+(c&1);
+                __builtin_memcpy(scratch+index32(r,8*j+c/2),&pair,4);
+            }
+        arch::wait_lds();
+#pragma unroll
+        for (int part=0; part<2; ++part) {
+            const int r = id/8+part*8, col = id%8*8;
+            uint32_t vals[4];
+            __builtin_memcpy(vals,__builtin_assume_aligned(scratch+index32(r,col/2),16),16);
+            auto* ptr = &out[{base.r+16*i+r,base.c+col}];
+            __builtin_memcpy(__builtin_assume_aligned(ptr,16),vals,16);
+        }
+        if (i+1<R/16) arch::wait_lds(); // Retire reads before the next band.
+    }
+    return;
+}
+#endif
 } // namespace detail
 
 struct block_coord { int m, n; };
@@ -106,7 +180,11 @@ __host__ __device__ inline block_coord raster(int pid, int grid_m, int grid_n) {
     return {first+local%height,local/height};
 }
 
+#ifdef KITTENS_GFX938
+template<int BM, int BN, int Waves, int Group, bool VA, bool VB, bool VectorOut = false>
+#else
 template<int BM, int BN, int Waves, int Group, bool VA, bool VB>
+#endif
 __global__ __launch_bounds__(Waves*64) void gemm_large(matrix a, matrix bt, matrix out) {
     static_assert((BM==64 || BM==128) && (BN==64 || BN==128));
     static_assert(Waves==4 || Waves==8);
@@ -166,14 +244,19 @@ __global__ __launch_bounds__(Waves*64) void gemm_large(matrix a, matrix bt, matr
     store(out,dst,{bm*wm+row,bn*wn+col});
 #else
     mma_ABt(acc,x,y,acc);
-    store(out,acc,{bm*wm+row,bn*wn+col});
+    if constexpr (VectorOut) detail::lds_pk(out,acc,{bm*wm+row,bn*wn+col},as);
+    else store(out,acc,{bm*wm+row,bn*wn+col});
 #endif
     return;
 }
 
 // One 32 KiB LDS buffer holds both K32 halves of a 128x128x64 tile.
 // Prefetch both halves together, then accumulate them in K order.
+#ifdef KITTENS_GFX938
+template<int Group, bool VectorOut = false>
+#else
 template<int Group>
+#endif
 __global__ __launch_bounds__(512) void gemm_large_bk64(matrix a, matrix bt, matrix out) {
     const int row = warpid()/2, col = warpid()%2;
     const auto [bm,bn] = raster<Group>(blockIdx.x,out.rows()/128,out.cols()/128);
@@ -229,7 +312,8 @@ __global__ __launch_bounds__(512) void gemm_large_bk64(matrix a, matrix bt, matr
     kittens::detail::convert_layout(dst,acc);
     store(out,dst,{bm*4+row,bn*2+col});
 #else
-    store(out,acc,{bm*4+row,bn*2+col});
+    if constexpr (VectorOut) detail::lds_pk(out,acc,{bm*4+row,bn*2+col},as);
+    else store(out,acc,{bm*4+row,bn*2+col});
 #endif
     return;
 }
@@ -239,7 +323,11 @@ inline bool fits_i32_elements(matrix x) {
 }
 
 // Eight waves share six 64x32 panels in a single 24 KiB LDS buffer.
+#ifdef KITTENS_GFX938
+template<int Group, bool VectorOut = false>
+#else
 template<int Group>
+#endif
 __global__ __launch_bounds__(512) void gemm_large_256x128(matrix a, matrix bt, matrix out) {
     const int w = __builtin_amdgcn_readfirstlane(warpid());
     const int row = w/2, col = w%2;
@@ -290,7 +378,8 @@ __global__ __launch_bounds__(512) void gemm_large_256x128(matrix a, matrix bt, m
     kittens::detail::convert_layout(dst,acc);
     store(out,dst,{bm*4+row,bn*2+col});
 #else
-    store(out,acc,{bm*4+row,bn*2+col});
+    if constexpr (VectorOut) detail::lds_pk(out,acc,{bm*4+row,bn*2+col},as);
+    else store(out,acc,{bm*4+row,bn*2+col});
 #endif
     return;
 }
@@ -300,6 +389,18 @@ inline void launch_large(matrix a, matrix bt, matrix out, hipStream_t stream) {
     const int blocks = (out.rows()/BM)*(out.cols()/BN);
     if (group<4>::aligned(a,0)) {
         if (group<4>::aligned(bt,0)) {
+#ifdef KITTENS_GFX938
+            if constexpr (BM==128 && BN==128 && Waves==8 && Group==1) {
+                if (group<4>::aligned(out,0)) {
+                    if (a.cols()%64==0)
+                        gemm_large_bk64<Group,true><<<blocks,512,0,stream>>>(a,bt,out);
+                    else
+                        gemm_large<BM,BN,Waves,Group,true,true,true><<<blocks,512,0,stream>>>(a,bt,out);
+                    HK_CHECK(hipGetLastError());
+                    return;
+                }
+            }
+#endif
             if (BM==128 && BN==128 && Waves==8 && a.cols()%64==0)
                 gemm_large_bk64<Group><<<blocks,512,0,stream>>>(a,bt,out);
             else

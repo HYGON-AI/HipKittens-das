@@ -36,6 +36,31 @@ __device__ inline f32x4 mmac(i16x4 a, i16x4 b, f32x4 c) {
 #endif
 }
 
+__device__ inline uint32_t bf16_pair_bits(float x, float y) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return std::bit_cast<uint32_t>(__builtin_hcu_cvt_pk_bf16_f32(0, x, 0, y, false));
+#else
+    (void)x; (void)y;
+    __builtin_unreachable();
+#endif
+}
+
+__device__ inline uint32_t swap_neighbor_lanes(uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_mov_dpp(u, 0xb1, 15, 15, false);
+#else
+    (void)u;
+    __builtin_unreachable();
+#endif
+}
+
+__device__ inline void wait_lds() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+    return;
+}
+
 __host__ __device__ inline uint16_t bf16_bits(float x) {
     const auto u = std::bit_cast<uint32_t>(x);
     if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16) | 0x40u);

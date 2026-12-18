@@ -5,7 +5,7 @@ HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKitte
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
 | `gfx936` | BW1000 | 基础 MMAC，整个 K 循环使用原生累加布局，写回前跨 lane 转为 `col_l`，软件 BF16 舍入 |
-| `gfx938` | BW1100 | MMAC 使用 `lit lts`，直接按 `col_l` 累加，硬件标量 BF16 转换 |
+| `gfx938` | BW1100 | MMAC 使用 `lit lts`，直接按 `col_l` 累加，部分全对齐整块采用硬件 BF16 成对转换，其中大块经 LDS 合并为 16 B 写回 |
 
 ## 构建与测试
 

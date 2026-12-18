@@ -63,7 +63,11 @@ __device__ inline void pipeline(matrix a, matrix bt, int bm, int bn, Consume con
     return;
 }
 
+#ifdef KITTENS_GFX938
+template<bool VectorA, bool VectorB, bool PackOut = false>
+#else
 template<bool VectorA, bool VectorB>
+#endif
 __global__ void gemm(matrix a, matrix bt, matrix out) {
     const int blocks_n = out.cols()/64;
     const int bm = blockIdx.x/blocks_n, bn = blockIdx.x%blocks_n;
@@ -86,7 +90,8 @@ __global__ void gemm(matrix a, matrix bt, matrix out) {
         mma_ABt(acc,x,y,acc);
         return;
     });
-    store(out,acc,{0,0,2*bm+warpid()/2,2*bn+warpid()%2});
+    if constexpr (PackOut) detail::direct_pk(out,acc,{2*bm+warpid()/2,2*bn+warpid()%2});
+    else store(out,acc,{0,0,2*bm+warpid()/2,2*bn+warpid()%2});
 #endif
     return;
 }
@@ -116,7 +121,13 @@ inline void launch(matrix a, matrix bt, matrix out, hipStream_t stream) {
         // 128 blocks on average per batch of up to 144 (two per gfx938 CU).
         if (grid>=128*tile_count(grid,144) && G::aligned(a,0) && G::aligned(bt,0) &&
             fits_i32_elements(a) && fits_i32_elements(bt)) {
-            gemm_large_256x128<4><<<grid,512,0,stream>>>(a,bt,out);
+#ifdef KITTENS_GFX938
+            // At large K the extra LDS exchange no longer pays for itself.
+            if (a.cols()<=3072 && G::aligned(out,0))
+                gemm_large_256x128<4,true><<<grid,512,0,stream>>>(a,bt,out);
+            else
+#endif
+                gemm_large_256x128<4><<<grid,512,0,stream>>>(a,bt,out);
             HK_CHECK(hipGetLastError());
             return;
         }
@@ -129,7 +140,9 @@ inline void launch(matrix a, matrix bt, matrix out, hipStream_t stream) {
         // Group M rows only on wide, deep grids with two vector operands.
         // The scalar paths and smaller grids measured better in row order.
         if (gm>=32 && gn>=56 && a.cols()/32>=64 && G::aligned(a,0) && G::aligned(bt,0)) {
-            if (a.cols()%64==0)
+            if (a.cols()%64==0 && G::aligned(out,0))
+                gemm_large_bk64<4,true><<<gm*gn,512,0,stream>>>(a,bt,out);
+            else if (a.cols()%64==0)
                 gemm_large_bk64<4><<<gm*gn,512,0,stream>>>(a,bt,out);
             else
                 gemm_large<128,128,8,4,true,true><<<gm*gn,512,0,stream>>>(a,bt,out);
@@ -179,8 +192,14 @@ inline void launch(matrix a, matrix bt, matrix out, hipStream_t stream) {
     const int blocks=(a.rows()/64)*(bt.rows()/64);
     // Every K step adds 32 BF16s. The two alignment decisions are invariant.
     if (G::aligned(a,0)) {
-        if (G::aligned(bt,0)) gemm<true,true><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
-        else gemm<true,false><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
+        if (G::aligned(bt,0)) {
+#ifdef KITTENS_GFX938
+            if (blocks<512 && G::aligned(out,0))
+                gemm<true,true,true><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
+            else
+#endif
+                gemm<true,true><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
+        } else gemm<true,false><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
     } else {
         if (G::aligned(bt,0)) gemm<false,true><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
         else gemm<false,false><<<blocks,G::GROUP_THREADS,0,stream>>>(a,bt,out);
