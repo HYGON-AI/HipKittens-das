@@ -9,31 +9,44 @@ namespace detail {
 #ifdef KITTENS_GFX936
 using acc_layout = mmac_native_l;
 
-// Each destination slot identifies (m,n) in a 16x16 fragment. Fetch all
-// four source slots collectively before selecting a lane-dependent slot.
+// Each pass pairs n_hi and m_lo by their XOR. Permute the four local
+// slots with two conditional swaps per value, before and after the shuffle.
 template<int M, int N, class To, class From>
 __device__ inline void convert_layout(rt_fl<M,N,To>& dst, const rt_fl<M,N,From>& src) {
     constexpr bool to_col = std::is_same_v<To,col_l> && std::is_same_v<From,mmac_native_l>;
     static_assert(to_col || (std::is_same_v<To,mmac_native_l> && std::is_same_v<From,col_l>));
-    const int r = laneid()%16, q = laneid()/16;
+    const int lane = laneid();
+    const int d0 = lane & 3, d1 = (lane >> 2) & 3, d2 = lane >> 4;
+    const int in = to_col ? d0 : d1;
+    const int out = to_col ? d1 : d0;
 #pragma unroll
     for (int i=0; i<M/16; ++i)
 #pragma unroll
         for (int j=0; j<N/16; ++j) {
-#pragma unroll
-            for (int s=0; s<4; ++s) {
-                const int m = to_col ? 4*q+s : r;
-                const int n = to_col ? r : 4*s+q;
-                const int lane = to_col ? m+16*(n%4) : n+16*(m/4);
-                const int slot = to_col ? n/4 : m%4;
-                float value = 0;
-#pragma unroll
-                for (int k=0; k<4; ++k) {
-                    float peer = arch::from_lane(src.tiles[i][j].slot(k),lane);
-                    if (slot==k) value = peer;
-                }
-                dst.tiles[i][j].slot(s) = value;
-            }
+            const auto& f0 = src.tiles[i][j];
+            const float x0 = f0.slot(0), x1 = f0.slot(1), x2 = f0.slot(2), x3 = f0.slot(3);
+            const float a0 = (in & 1) ? x1 : x0;
+            const float a1 = (in & 1) ? x0 : x1;
+            const float a2 = (in & 1) ? x3 : x2;
+            const float a3 = (in & 1) ? x2 : x3;
+            auto peer = [&](float v, int p) {
+                const int from = to_col ? (d0<<4) | (d2<<2) | (d1^p)
+                                        : (d1<<4) | ((d0^p)<<2) | d2;
+                return arch::from_lane(v,from);
+            };
+            const float b0 = peer((in & 2) ? a2 : a0,0);
+            const float b1 = peer((in & 2) ? a3 : a1,1);
+            const float b2 = peer((in & 2) ? a0 : a2,2);
+            const float b3 = peer((in & 2) ? a1 : a3,3);
+            const float c0 = (out & 2) ? b2 : b0;
+            const float c1 = (out & 2) ? b3 : b1;
+            const float c2 = (out & 2) ? b0 : b2;
+            const float c3 = (out & 2) ? b1 : b3;
+            auto& result = dst.tiles[i][j];
+            result.slot(0) = (out & 1) ? c1 : c0;
+            result.slot(1) = (out & 1) ? c0 : c1;
+            result.slot(2) = (out & 1) ? c3 : c2;
+            result.slot(3) = (out & 1) ? c2 : c3;
             // Bound live shuffle results during large native-to-column conversions.
             if constexpr (to_col && M*N > 1024) {
                 auto& f = dst.tiles[i][j];
