@@ -33,9 +33,21 @@ make -B -j4 headers unit standalone python 2>&1 | tee "$out/build.log"
 )
 ldd "$out/tk_kernel.so" > "$out/ldd.log"
 if grep -Ei 'libtorch|libhipblaslt|not found' "$out/ldd.log"; then exit 1; fi
-sha256sum "$out"/{tk_kernel.so,wave,gemm} | tee "$out/binaries.sha256"
+sha256sum "$out"/{tk_kernel.so,wave,gemm,gemm_fp16} | tee "$out/binaries.sha256"
 "$out/wave" 2>&1 | tee "$out/wave.log"
 "$out/gemm" 2>&1 | tee "$out/gemm.log"
+"$out/gemm_fp16" 2>&1 | tee "$out/gemm_fp16.log"
 "$PYTHON" -u kernels/hcu/gemm/bf16fp32/test.py 2>&1 | tee "$out/python.log"
-echo "Required checks passed. Running the separate upstream suite."
-"$PYTHON" -u kernels/hcu/gemm/bf16fp32/test.py --upstream 2>&1 | tee "$out/upstream.log"
+"$PYTHON" -u kernels/hcu/gemm/fp16fp32/test.py 2>&1 | tee "$out/python_fp16.log"
+for dtype in bf16fp32 fp16fp32; do
+    "$PYTHON" -u "kernels/hcu/gemm/$dtype/test_tails.py" 2>&1 | tee "$out/tails_$dtype.log"
+done
+echo "Required checks passed. Running both upstream suites."
+status=0
+for dtype in bf16fp32 fp16fp32; do
+    rc=0
+    "$PYTHON" -u "kernels/hcu/gemm/$dtype/test.py" --upstream 2>&1 | tee "$out/upstream_$dtype.log" || rc=$?
+    echo "$rc" > "$out/upstream_$dtype.rc"
+    if ((rc)); then status=$rc; fi
+done
+exit "$status"

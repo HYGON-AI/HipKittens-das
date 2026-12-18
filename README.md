@@ -1,10 +1,10 @@
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并写回 BF16。支持任意合法正维度，无需调用方补齐尾块。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
-| `gfx936` | BW1000 | 基础 MMAC，整个 K 循环使用原生累加布局，写回前跨 lane 转为 `col_l`，软件 BF16 舍入 |
+| `gfx936` | BW1000 | 基础 MMAC，整个 K 循环使用原生累加布局，写回前跨 lane 转为 `col_l`，软件 BF16 舍入，硬件 FP16 转换 |
 | `gfx938` | BW1100 | MMAC 使用 `lit lts`，直接按 `col_l` 累加，部分全对齐整块采用硬件 BF16 成对转换，其中大块经 LDS 合并为 16 B 写回 |
 
 ## 构建与测试
@@ -20,11 +20,12 @@ export PYTHONPATH="$PWD/build/$HCU_ARCH"
 
 make -j4 check
 python3 kernels/hcu/gemm/bf16fp32/test_tails.py
+python3 kernels/hcu/gemm/fp16fp32/test_tails.py
 ```
 
-- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。只有一张可见卡时跳过跨卡用例。
-- [尾块测试](kernels/hcu/gemm/bf16fp32/test_tails.py) 单独运行，验证小整数、随机 BF16、不同存储偏移、非默认 stream、NaN 守卫与重复写回。
-- `make upstream` 单独运行上游 7 组数值回归。原始 `allclose(rtol=1e-2)` 对近零值敏感，另列 `atol=0.01` 诊断。原始判据失败时命令返回非零。
+- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。只有一张可见卡时跳过跨卡用例。
+- [尾块测试](kernels/hcu/gemm/bf16fp32/test_tails.py) 单独运行，验证小整数、随机 BF16 和 FP16、不同存储偏移、非默认 stream、NaN 守卫与重复写回。
+- `make upstream` 和 `make upstream-fp16` 分别运行上游 7 组数值回归。原始 `allclose(rtol=1e-2)` 对近零值敏感，另列 `atol=0.01` 诊断。原始判据失败时命令返回非零。
 - `bash tests/validate.sh` 强制重编并记录环境、反汇编、依赖及项目必测结果，再运行上游回归。日志写入 `build/$HCU_ARCH/`，重新运行前请备份需要保留的旧日志。
 
 只构建 Python 扩展可用 `make python`。仅验证 C++ 接口和算子时可执行下列命令。
@@ -33,6 +34,7 @@ python3 kernels/hcu/gemm/bf16fp32/test_tails.py
 make -j4 headers unit standalone
 "build/$HCU_ARCH/wave"
 "build/$HCU_ARCH/gemm"
+"build/$HCU_ARCH/gemm_fp16"
 ```
 
 ## Python 调用
@@ -51,14 +53,20 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
                            atol=1e-3, rtol=1e-2)
 ```
 
-三个参数均为同卡、连续、二维 BF16 张量，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
+三个参数均为同卡、连续的二维张量，必须同为 `torch.bfloat16` 或同为 `torch.float16`，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
 
 ## C++ 接口与派发
 
-通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。`mma_ABt(D,A,Bt,C0)` 接受行布局 BF16 输入和列布局 FP32 累加器，允许非零初值、原位或分离累加。寄存器 tile 的行列维度须为 16 的正倍数。
+通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。寄存器 tile 的行列维度须为 16 的正倍数。`mma_AB`、`mma_ABt`、`mma_AtB`、`mma_AtBt` 接受同类型 BF16 或 FP16 输入，依次要求左右布局为行/列、行/行、列/列、列/行。累加器与结果均为 FP32 列布局，支持非零初值和原位累加。
 
-[GEMM 入口](kernels/hcu/gemm/bf16fp32/kernel.cuh) 对 M、N 为 64 的倍数且 K 为 32 的倍数的输入，若 M、N 分别为 256、128 的倍数，A、Bt 均对齐且各自元素数不超过 `INT_MAX`，K ≥ 1024 且 256×128 网格满足 `grid ≥ 128 × ceil(grid/144)`，则优先采用 [256×128×32 单缓冲](kernels/hcu/gemm/bf16fp32/block.cuh)，否则选择 64×64 小块或 128×128 大块。两种架构分别按网格、对齐及归约规模选择适用路径。大块在 A、Bt 均对齐且 K 为 64 的倍数时采用 128×128×64 单缓冲，其余大块采用 K32 双缓冲，均使用 LDS XOR 映射，A、Bt 独立选择 16 B 向量搬运或标量回退。其余合法输入进入统一的[受保护尾块内核](kernels/hcu/gemm/bf16fp32/masked.cuh)，无效输入补正零，仅写回有效元素。
+[寄存器转换](include/hcu/ops/warp/register/tile/conversions.cuh)中，`swap_layout` 保留矩阵坐标，`transpose` 转置矩阵并翻转布局，`transpose_sep` 和方阵 `transpose_inplace` 转置矩阵并保留布局。`swap_layout_inplace` 返回新布局的引用，切回前只通过返回的引用访问。`subtile_inplace<Rows>(tile,idx)` 返回连续 Rows 行的视图，idx 按切片编号且须在范围内。`copy` 可直接写入可变视图，父 tile 须在视图使用期间保持有效。
 
-对于 A、Bt 均对齐且 M、N、K 都是 64 的倍数的小网格（至多 192 个 64×64 块，512 ≤ K ≤ 8192），采用 64×64×64 单缓冲。部分小网格沿 K 分片，按固定顺序归约 FP32 部分和，舍入结果可能与不分片时略有不同。Split-K 在每卡缓存至多 4 个 4 MiB 工作区，用事件保护跨流复用，槽位争用时可临时异步分配。调用方无需传入工作区，图捕获时使用不分片的单核路径。
+[BF16 入口](kernels/hcu/gemm/bf16fp32/kernel.cuh) 与 [FP16 入口](kernels/hcu/gemm/fp16fp32/kernel.cuh) 可同时包含。分别以 `hk_gemm::matrix` 和 `hk_gemm::hf_matrix` 调用 `hk_gemm::launch(a, bt, out, stream)`。
+
+对 M、N 为 64 的倍数且 K 为 32 的倍数的输入，若 M、N 分别为 256、128 的倍数，A、Bt 均对齐且各自元素数不超过 `INT_MAX`，K ≥ 1024 且 256×128 网格满足 `grid ≥ 128 × ceil(grid/144)`，则优先采用 [256×128×32 单缓冲](kernels/hcu/gemm/shared/block.cuh)，否则选择 64×64 小块或 128×128 大块。两种架构分别按网格、对齐及归约规模选择适用路径。大块在 A、Bt 均对齐且 K 为 64 的倍数时采用 128×128×64 单缓冲，其余大块采用 K32 双缓冲，均使用 LDS XOR 映射，A、Bt 独立选择 16 B 向量搬运或标量回退。其余合法输入进入统一的[受保护尾块内核](kernels/hcu/gemm/shared/masked.cuh)，无效输入补正零，仅写回有效元素。
+
+对于 A、Bt 均对齐且 M、N、K 都是 64 的倍数的小网格（至多 192 个 64×64 块，512 ≤ K ≤ 8192），采用 64×64×64 单缓冲。部分小网格沿 K 分片，按固定顺序归约 FP32 部分和，舍入结果可能与不分片时略有不同。两种类型在同一个 `tk_kernel.so` 内共用 Split-K 槽位池，每卡缓存至多 4 个 4 MiB 工作区，用事件保护跨流复用，槽位争用时可临时异步分配。调用方无需传入工作区，图捕获时使用不分片的单核路径。
+
+FP16 采用最近偶数舍入，常规测试对照 FP32 矩阵乘法转 FP16 的结果，使用 `atol=rtol=1e-3`。两种架构的部分全对齐整块复用 LDS 做 16 B 合并写回。输出偏移导致未对齐时使用标量写回。FP16 在上述小网格范围内还对至多 32 个块且 K > 6144 的输入启用确定性 Split-K。
 
 [上游来源与适配范围](docs/upstream.md) · [MIT 许可](LICENSE)

@@ -11,15 +11,31 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-tags=(BAD_TYPE BAD_LAYOUT BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
-if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA); fi
+for dtype in bf16fp32 fp16fp32; do
+    echo "#include \"kernels/hcu/gemm/$dtype/kernel.cuh\"" > "$out/one.cpp"
+    "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
+    echo "PASS independent $dtype"
+done
+"$HIPCXX" "$@" -DFP16_FIRST -c tests/unit/hcu/headers.cpp -o "$out/reverse.o"
+echo "PASS both GEMM include orders"
+tags=(BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
+      BAD_FLOAT_MMA BAD_TRANSPOSE BAD_SLICE
+      BAD_AB_LAYOUT BAD_AB_K BAD_ABt_LAYOUT BAD_ABt_K BAD_AtB_LAYOUT BAD_AtB_K BAD_AtBt_LAYOUT BAD_AtBt_K
+      BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
+if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
         echo "unexpected success $tag"; exit 1
     fi
     case "$tag" in
+        BAD_AB_*) expected="no matching function for call to 'mma_AB'" ;;
+        BAD_ABt_*) expected="no matching function for call to 'mma_ABt'" ;;
+        BAD_AtB_*) expected="no matching function for call to 'mma_AtB'" ;;
+        BAD_AtBt_*) expected="no matching function for call to 'mma_AtBt'" ;;
+        BAD_TRANSPOSE) expected="In-place transpose requires a square tile" ;;
+        BAD_SLICE) expected="Invalid register row slice" ;;
         BAD_NATIVE_STORE) expected="Convert native MMAC layout" ;;
-        BAD_NATIVE_MMA) expected="no matching function for call to 'mma_ABt'" ;;
+        BAD_FLOAT_MMA|BAD_NATIVE_MMA|BAD_HALF_ACC|BAD_MIXED_MMA) expected="no matching function for call to 'mma_ABt'" ;;
         BAD_ST_SHAPE)
             # Clang may print the alias parameters R/C instead of Rows/Cols.
             grep -Eq "deduced conflicting values for parameter '(R|Rows)' .*32.*64" "$out/$tag.log"
