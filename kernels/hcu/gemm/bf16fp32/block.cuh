@@ -414,4 +414,108 @@ inline void launch_large(matrix a, matrix bt, matrix out, hipStream_t stream) {
     HK_CHECK(hipGetLastError());
     return;
 }
+
+namespace detail {
+using small_acc = rt_fl<32,32,kittens::detail::acc_layout>;
+
+// Keep native slots until the final store. C can start at any BF16 offset.
+__device__ inline void store_small(matrix out, const small_acc& acc, int tile) {
+    const int n = out.cols()/64;
+    const int row = 2*(tile/n)+warpid()/2, col = 2*(tile%n)+warpid()%2;
+#ifdef KITTENS_GFX938
+    direct_pk(out,acc,{row,col});
+#else
+    arch::schedule_boundary();
+    rt_fl<32,32,col_l> dst;
+    kittens::detail::convert_layout(dst,acc);
+    store(out,dst,{row,col});
+#endif
+    return;
+}
+} // namespace detail
+
+// Four waves share one pair of K64 panels per operand. Each split owns a
+// contiguous interval of K64 steps, including when the division is uneven.
+template<bool Split>
+__global__ __launch_bounds__(256) void gemm_small_bk64(matrix a, matrix bt, matrix out,
+                                                       arch::f32x4* partial, int splits) {
+    const int pid = blockIdx.x, tile = Split ? pid/splits : pid;
+    const int part = pid-tile*splits, steps = a.cols()/64;
+    const int first = Split ? steps*part/splits : 0;
+    const int end = Split ? steps*(part+1)/splits : steps;
+    const int n = bt.rows()/64, row = (tile/n)*64, col = (tile%n)*64;
+    __shared__ detail::panel as[2], bs[2];
+    detail::team::transfer<64,32,true> x[2], y[2];
+    detail::small_acc acc;
+    zero(acc);
+    auto prefetch = [&](int t) {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            x[h].prefetch(a,{row,t*64+32*h});
+            y[h].prefetch(bt,{col,t*64+32*h});
+        }
+    };
+    auto commit = [&]() {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            x[h].commit(as[h]);
+            y[h].commit(bs[h]);
+        }
+    };
+    auto consume = [&]() {
+#pragma unroll
+        for (int h=0; h<2; ++h) {
+            rt_bf<32,32> u,v;
+            load(u,subtile_inplace<32,32>(as[h],{warpid()/2,0}));
+            load(v,subtile_inplace<32,32>(bs[h],{warpid()%2,0}));
+            kittens::detail::mma_accumulate(acc,u,v,acc);
+            if (h==0) arch::schedule_boundary();
+        }
+    };
+    prefetch(first);
+    commit();
+    detail::team::sync();
+    for (int t=first+1; t<end; ++t) {
+        prefetch(t);
+        arch::schedule_boundary();
+        consume();
+        arch::schedule_boundary();
+        detail::team::sync(); // Retire both halves before overwriting LDS.
+        commit();
+        detail::team::sync();
+    }
+    consume();
+    if constexpr (Split) {
+        // One plane per fragment, with adjacent float4 vectors across lanes.
+#pragma unroll
+        for (int i=0; i<4; ++i)
+            partial[(pid*4+i)*256+threadIdx.x] =
+                std::bit_cast<arch::f32x4>(acc.tiles[i/2][i%2].data);
+    } else {
+        detail::store_small(out,acc,tile);
+    }
+    return;
+}
+
+// One block per output tile. Always add the partials in increasing K order.
+template<class V>
+__global__ __launch_bounds__(256) void gemm_reduce(const V* partial, matrix out, int splits) {
+    const int first = blockIdx.x*splits;
+    V sum[4];
+#pragma unroll
+    for (int i=0; i<4; ++i)
+        sum[i] = partial[(4*first+i)*256+threadIdx.x];
+#pragma unroll 1
+    for (int s=first+1; s<first+splits; ++s) {
+#pragma unroll
+        for (int i=0; i<4; ++i)
+            sum[i] += partial[(4*s+i)*256+threadIdx.x];
+    }
+    detail::small_acc acc;
+#pragma unroll
+    for (int i=0; i<4; ++i)
+        __builtin_memcpy(acc.tiles[i/2][i%2].data,&sum[i],sizeof(V));
+    detail::store_small(out,acc,blockIdx.x);
+    return;
+}
 } // namespace hk_gemm

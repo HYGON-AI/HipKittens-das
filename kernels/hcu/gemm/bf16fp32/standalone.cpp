@@ -183,7 +183,7 @@ int main() try {
     using shape=std::array<int,3>;
     int count=0, rejected=0;
     for (auto [m,n,k] : {shape{64,64,32}, shape{128,192,96}, shape{192,128,96},
-                         shape{512,1024,1024}, shape{1024,512,1024}}) {
+                         shape{512,1024,1024}, shape{1024,512,1024}, shape{128,128,2048}}) {
         for (int mode=2; mode<(k==96?7:4); ++mode) {
             check_gemm(m,n,k,mode);
             count+=2;

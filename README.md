@@ -57,6 +57,8 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 
 通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。`mma_ABt(D,A,Bt,C0)` 接受行布局 BF16 输入和列布局 FP32 累加器，允许非零初值、原位或分离累加。寄存器 tile 的行列维度须为 16 的正倍数。
 
-[GEMM 入口](kernels/hcu/gemm/bf16fp32/kernel.cuh) 对 M、N 为 64 的倍数且 K 为 32 的倍数的输入，若 M、N 分别为 256、128 的倍数，A、Bt 均对齐且各自元素数不超过 `INT_MAX`，K ≥ 1024 且 256×128 网格满足 `grid ≥ 128 × ceil(grid/144)`，则优先采用 [256×128×32 单缓冲](kernels/hcu/gemm/bf16fp32/block.cuh)，否则选择 64×64×32 或 128×128 大块。两种架构分别按网格、对齐及归约规模选择适用路径。大块在 A、Bt 均对齐且 K 为 64 的倍数时采用 128×128×64 单缓冲，其余整块采用 K32 双缓冲，均使用 LDS XOR 映射，A、Bt 独立选择 16 B 向量搬运或标量回退。其余合法输入进入统一的[受保护尾块内核](kernels/hcu/gemm/bf16fp32/masked.cuh)，无效输入补正零，仅写回有效元素。
+[GEMM 入口](kernels/hcu/gemm/bf16fp32/kernel.cuh) 对 M、N 为 64 的倍数且 K 为 32 的倍数的输入，若 M、N 分别为 256、128 的倍数，A、Bt 均对齐且各自元素数不超过 `INT_MAX`，K ≥ 1024 且 256×128 网格满足 `grid ≥ 128 × ceil(grid/144)`，则优先采用 [256×128×32 单缓冲](kernels/hcu/gemm/bf16fp32/block.cuh)，否则选择 64×64 小块或 128×128 大块。两种架构分别按网格、对齐及归约规模选择适用路径。大块在 A、Bt 均对齐且 K 为 64 的倍数时采用 128×128×64 单缓冲，其余大块采用 K32 双缓冲，均使用 LDS XOR 映射，A、Bt 独立选择 16 B 向量搬运或标量回退。其余合法输入进入统一的[受保护尾块内核](kernels/hcu/gemm/bf16fp32/masked.cuh)，无效输入补正零，仅写回有效元素。
+
+对于 A、Bt 均对齐且 M、N、K 都是 64 的倍数的小网格（至多 192 个 64×64 块，512 ≤ K ≤ 8192），采用 64×64×64 单缓冲。部分小网格沿 K 分片，按固定顺序归约 FP32 部分和，舍入结果可能与不分片时略有不同。Split-K 在每卡缓存至多 4 个 4 MiB 工作区，用事件保护跨流复用，槽位争用时可临时异步分配。调用方无需传入工作区，图捕获时使用不分片的单核路径。
 
 [上游来源与适配范围](docs/upstream.md) · [MIT 许可](LICENSE)
