@@ -2,6 +2,22 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#ifdef FP16_FIRST
+#include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
+#include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
+#else
+#include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
+#include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
+#endif
+
+void smoke_gemm(hk_gemm::matrix a, hk_gemm::matrix b, hk_gemm::matrix c,
+                hk_gemm::hf_matrix x, hk_gemm::hf_matrix y, hk_gemm::hf_matrix z,
+                hipStream_t stream) {
+    hk_gemm::launch(a,b,c,stream);
+    hk_gemm::launch(x,y,z,stream);
+    return;
+}
+
 using namespace kittens;
 using view = gl<bf16,-1,-1,-1,-1>;
 using half_view = gl<half,-1,-1,-1,-1>;

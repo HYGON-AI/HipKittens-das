@@ -11,6 +11,13 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
+for dtype in bf16fp32 fp16fp32; do
+    echo "#include \"kernels/hcu/gemm/$dtype/kernel.cuh\"" > "$out/one.cpp"
+    "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
+    echo "PASS independent $dtype"
+done
+"$HIPCXX" "$@" -DFP16_FIRST -c tests/unit/hcu/headers.cpp -o "$out/reverse.o"
+echo "PASS both GEMM include orders"
 tags=(BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
       BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
 if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA); fi

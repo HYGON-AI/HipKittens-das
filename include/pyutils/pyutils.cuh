@@ -36,15 +36,22 @@ struct tensor_info {
     int64_t rows, cols;
 };
 
-inline tensor_info check_matrix(const pyb::object& torch, const pyb::object& x, const char* name) {
+inline tensor_info check_matrix(const pyb::object& torch, const pyb::object& x, const char* name,
+                                pyb::object& dtype) {
     auto fail = [name](const char* message) { throw pyb::value_error(std::string(name)+message); };
     if (!pyb::isinstance(x,torch.attr("Tensor"))) fail(" must be a tensor");
     if (!x.attr("is_cuda").cast<bool>()) fail(" must be on GPU");
-    if (!x.attr("dtype").is(torch.attr("bfloat16"))) fail(" must be bfloat16");
-    if (x.attr("ndim").cast<int>()!=2) fail(" must have rank 2");
+    if (!dtype) {
+        dtype = x.attr("dtype");
+        if (dtype.ptr()!=torch.attr("bfloat16").ptr() && dtype.ptr()!=torch.attr("float16").ptr())
+            fail(" must be bfloat16 or float16");
+    } else if (x.attr("dtype").ptr()!=dtype.ptr()) {
+        throw pyb::value_error(std::string(name)+" must match A dtype "+pyb::str(dtype).cast<std::string>());
+    }
+    const pyb::tuple shape = x.attr("shape");
+    if (shape.size()!=2) fail(" must have rank 2");
     if (!x.attr("is_contiguous")().cast<bool>()) fail(" must be contiguous");
-    return {x.attr("device").attr("index").cast<int>(),
-            x.attr("size")(0).cast<int64_t>(),x.attr("size")(1).cast<int64_t>()};
+    return {x.attr("device").attr("index").cast<int>(),shape[0].cast<int64_t>(),shape[1].cast<int64_t>()};
 }
 
 inline hipStream_t current_stream(const pyb::object& torch, const pyb::object& a) {

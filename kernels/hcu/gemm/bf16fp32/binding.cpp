@@ -2,15 +2,16 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kernel.cuh"
+#include "../fp16fp32/kernel.cuh"
 #include "pyutils/pyutils.cuh"
 #include <unordered_map>
 
 namespace py = pybind11;
 
 namespace {
-using hk_gemm::matrix;
-matrix as_matrix(const py::object& tensor, kittens::py::tensor_info shape) {
-    return kittens::make_gl<matrix>(tensor.attr("data_ptr")().cast<uint64_t>(),
+template<class Matrix>
+Matrix as_matrix(const py::object& tensor, kittens::py::tensor_info shape) {
+    return kittens::make_gl<Matrix>(tensor.attr("data_ptr")().cast<uint64_t>(),
                                    1,1,int(shape.rows),int(shape.cols));
 }
 
@@ -32,9 +33,10 @@ void check_device(int index) {
 
 void dispatch_micro(const py::object& a, const py::object& bt, const py::object& c) {
     auto torch=py::module_::import("torch");
-    auto x=kittens::py::check_matrix(torch,a,"A");
-    auto y=kittens::py::check_matrix(torch,bt,"Bt");
-    auto z=kittens::py::check_matrix(torch,c,"C");
+    py::object dtype;
+    auto x=kittens::py::check_matrix(torch,a,"A",dtype);
+    auto y=kittens::py::check_matrix(torch,bt,"Bt",dtype);
+    auto z=kittens::py::check_matrix(torch,c,"C",dtype);
     if (x.device!=y.device || x.device!=z.device)
         throw py::value_error("A, Bt and C must be on the same GPU");
     if (x.cols!=y.cols || z.rows!=x.rows || z.cols!=y.rows)
@@ -42,8 +44,13 @@ void dispatch_micro(const py::object& a, const py::object& bt, const py::object&
     hk_gemm::validate(x.rows,y.rows,x.cols);
     kittens::py::scoped_device guard(x.device);
     check_device(x.device);
-    matrix av=as_matrix(a,x), bv=as_matrix(bt,y), cv=as_matrix(c,z);
-    hk_gemm::launch(av,bv,cv,kittens::py::current_stream(torch,a));
+    const auto stream = kittens::py::current_stream(torch,a);
+    auto submit = [&]<class Matrix>() {
+        hk_gemm::launch(as_matrix<Matrix>(a,x),as_matrix<Matrix>(bt,y),as_matrix<Matrix>(c,z),stream);
+        return;
+    };
+    if (dtype.ptr()==torch.attr("float16").ptr()) submit.template operator()<hk_gemm::hf_matrix>();
+    else submit.template operator()<hk_gemm::matrix>();
     guard.restore();
     return;
 }

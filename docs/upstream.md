@@ -5,13 +5,15 @@
 | 上游参考 | 本工程实现 | 适配范围 |
 | --- | --- | --- |
 | `include/kittens.cuh`、`include/cdna3/includes.cuh`、`kernels/common.mk` | [入口](../include/kittens.cuh)、[构建配置](../make/hcu.mk) | 显式选择 gfx936 或 gfx938，分离纯 HIP 目标和 Python 扩展，检查宏与设备编译目标 |
-| `include/cdna3/common/` | [BF16 类型及转换](../include/hcu/common/base_types.cuh)、[gfx936](../include/hcu/arch/gfx936/intrinsics.cuh)、[gfx938](../include/hcu/arch/gfx938/intrinsics.cuh) | wave64，BF16 标量和成对转换，按目标选择 MMAC 与舍入实现 |
+| `include/cdna3/common/` | [BF16 和 FP16 类型及转换](../include/hcu/common/base_types.cuh)、[gfx936](../include/hcu/arch/gfx936/intrinsics.cuh)、[gfx938](../include/hcu/arch/gfx938/intrinsics.cuh) | wave64，BF16 和 FP16 标量及成对转换，按目标选择 MMAC 与舍入实现 |
 | `include/cdna3/types/` | [动态全局视图](../include/hcu/types/global/gl.cuh)、[寄存器 tile](../include/hcu/types/register/rt.cuh)、[共享 tile](../include/hcu/types/shared/st.cuh) | 保留坐标、行列布局与分块，64×32 和 32×32 的共享 tile 采用 XOR 地址映射 |
 | `include/cdna3/ops/warp/register/tile/` | [矩阵乘累加](../include/hcu/ops/warp/register/tile/mma.cuh)、[清零](../include/hcu/ops/warp/register/tile/maps.cuh) | 公开 `mma_ABt` 保持 FP32 列布局，支持原位或分离累加 |
 | `include/cdna3/ops/warp/shared/tile/`、`include/cdna3/ops/{warp,group}/memory/tile/` | [协作加载](../include/hcu/ops/group/memory/tile/global_to_shared.cuh)、[共享块读取](../include/hcu/ops/warp/memory/tile/shared_to_register.cuh)、[寄存器读写](../include/hcu/ops/warp/memory/tile/global_to_register.cuh) | 普通指针访存，支持 4 wave 协作、整块及子块读取，按各输入对齐情况选择向量或标量搬运 |
-| `analysis/bf16_gemm/mi325x/kernel_1024.cpp`、`kernels/cdna4/gemm/bf16fp32/` | [GEMM 入口](../kernels/hcu/gemm/bf16fp32/kernel.cuh)、[大块](../kernels/hcu/gemm/bf16fp32/block.cuh)、[尾块](../kernels/hcu/gemm/bf16fp32/masked.cuh) | 保留三参数调用和上游 7 组数值测试。64²、128² 整块用双缓冲，按目标选择网格分组。任一维有尾块时整次调用采用单缓冲掩码路径 |
+| `analysis/bf16_gemm/mi325x/kernel_1024.cpp`、`kernels/cdna4/gemm/bf16fp32/` | [BF16](../kernels/hcu/gemm/bf16fp32/kernel.cuh)、[FP16](../kernels/hcu/gemm/fp16fp32/kernel.cuh)、[大块](../kernels/hcu/gemm/shared/block.cuh)、[尾块](../kernels/hcu/gemm/shared/masked.cuh) | 保留三参数调用和上游 7 组数值测试。两种输入类型共用 64²、128²、256×128 整块和确定性 Split-K，按目标选择缓冲、写回和网格分组。任一维有尾块时整次调用采用单缓冲掩码路径 |
 | `include/pyutils/pyutils.cuh`、`kernels/cdna4/epilogue_fusion/` | [张量与设备检查](../include/pyutils/pyutils.cuh)、[绑定](../kernels/hcu/gemm/bf16fp32/binding.cpp) | 检查 dtype、形状、连续性、同卡与输出重叠，使用当前 stream 并恢复调用方设备 |
 
 gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 在整个 K 循环保持原生布局，写回前转换一次。gfx938 使用带 `lit lts` 修饰符的 MMAC，直接按列布局累加。两种架构共用尾块边界判断、正零填充和受保护写回。
 
-当前范围限于 BF16 输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp) 和[尾块测试](../kernels/hcu/gemm/bf16fp32/test_tails.py) 验证。
+FP16 路径在本工程的 BF16 流水线基础上扩展，以 FP32 寄存器累加，使用最近偶数舍入写回。两种类型由同一 Python 扩展按输入类型分派，并共用有界工作区。
+
+当前范围限于 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。

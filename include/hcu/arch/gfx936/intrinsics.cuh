@@ -85,4 +85,21 @@ __host__ __device__ inline uint16_t bf16_bits(float x) {
     // gfx936 lacks hcu-bf16-insts. Use integer ties-to-even on both passes.
     return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
+
+__device__ inline uint32_t swap_neighbor_lanes(uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_mov_dpp(u, 0xb1, 15, 15, false);
+#else
+    (void)u;
+    __builtin_unreachable();
+#endif
+}
+
+__device__ inline void wait_lds() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+    return;
+}
+
 } // namespace kittens::arch
