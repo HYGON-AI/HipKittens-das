@@ -9,14 +9,16 @@ template<class Value, class Layout>
 struct rt_base {
     using T = Value;
     using layout = Layout;
-    static constexpr bool accumulator = std::is_same_v<layout, col_l>
+    static constexpr bool accumulator = std::is_same_v<T,float> &&
+        (std::is_same_v<layout,col_l>
 #ifdef KITTENS_GFX936
-                                     || std::is_same_v<layout, detail::mmac_native_l>
+         || std::is_same_v<layout,detail::mmac_native_l>
 #endif
-                                     ;
-    static_assert(((std::is_same_v<T, bf16> || std::is_same_v<T, half>) && std::is_same_v<layout, row_l>) ||
-                  (std::is_same_v<T, float> && accumulator),
-                  "Supported fragments: BF16/FP16 row_l and FP32 accumulator layouts");
+        );
+    static_assert(accumulator ||
+                  ((std::is_same_v<T,bf16> || std::is_same_v<T,half> || std::is_same_v<T,float>) &&
+                   (std::is_same_v<layout,row_l> || std::is_same_v<layout,col_l>)),
+                  "Supported fragments: BF16/FP16/FP32 row_l or col_l and native FP32 accumulators");
     using dtype = std::conditional_t<std::is_same_v<T, half>, half_2,
                   std::conditional_t<std::is_same_v<T, bf16>, bf16_2, float2>>;
     using T2 = dtype;

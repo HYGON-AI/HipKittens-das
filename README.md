@@ -57,7 +57,9 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 
 ## C++ 接口与派发
 
-通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。`mma_ABt(D,A,Bt,C0)` 接受同类型的行布局 BF16 或 FP16 输入和列布局 FP32 累加器，允许非零初值、原位或分离累加。寄存器 tile 的行列维度须为 16 的正倍数。
+通过 [kittens.cuh](include/kittens.cuh) 使用 `kittens` 命名空间，参考[单 wave 示例](tests/unit/hcu/headers.cpp)。寄存器 tile 的行列维度须为 16 的正倍数。`mma_AB`、`mma_ABt`、`mma_AtB`、`mma_AtBt` 接受同类型 BF16 或 FP16 输入，依次要求左右布局为行/列、行/行、列/列、列/行。累加器与结果均为 FP32 列布局，支持非零初值和原位累加。
+
+[寄存器转换](include/hcu/ops/warp/register/tile/conversions.cuh)中，`swap_layout` 保留矩阵坐标，`transpose` 转置矩阵并翻转布局，`transpose_sep` 和方阵 `transpose_inplace` 转置矩阵并保留布局。`swap_layout_inplace` 返回新布局的引用，切回前只通过返回的引用访问。`subtile_inplace<Rows>(tile,idx)` 返回连续 Rows 行的视图，idx 按切片编号且须在范围内。`copy` 可直接写入可变视图，父 tile 须在视图使用期间保持有效。
 
 [BF16 入口](kernels/hcu/gemm/bf16fp32/kernel.cuh) 与 [FP16 入口](kernels/hcu/gemm/fp16fp32/kernel.cuh) 可同时包含。分别以 `hk_gemm::matrix` 和 `hk_gemm::hf_matrix` 调用 `hk_gemm::launch(a, bt, out, stream)`。
 

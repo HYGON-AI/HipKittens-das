@@ -47,11 +47,24 @@ __global__ void smoke(view a, view bt, view out) {
     rt_bf<16,16> y;
     mma_ABt(x,y,y,x);
 #elif defined(BAD_LAYOUT)
-    rt_bf<16,16,col_l> invalid;
+    rt_bf<16,16,ducks::st_layout::row> invalid;
     (void)invalid;
 #elif defined(BAD_HALF_LAYOUT)
-    rt_hf<16,16,col_l> invalid;
+    rt_hf<16,16,ducks::st_layout::row> invalid;
     (void)invalid;
+#elif defined(BAD_NATIVE_INPUT)
+    rt_bf<16,16,detail::mmac_native_l> invalid;
+    (void)invalid;
+#elif defined(BAD_TRANSPOSE)
+    rt_hf<16,32> x;
+    transpose_inplace(x);
+#elif defined(BAD_SLICE)
+    rt_fl<48,16> x;
+    (void)subtile_inplace<32>(x,0);
+#elif defined(BAD_FLOAT_MMA)
+    rt_fl<16,16> x;
+    rt_fl<16,16,col_l> c;
+    mma_ABt(c,x,x,c);
 #elif defined(BAD_HALF_ACC)
     rt_hf<16,16> x;
     mma_ABt(x,x,x,x);
@@ -60,6 +73,46 @@ __global__ void smoke(view a, view bt, view out) {
     rt_bf<16,16> y;
     rt_fl<16,16,col_l> acc;
     mma_ABt(acc,x,y,acc);
+#elif defined(BAD_AB_LAYOUT)
+    rt_bf<16,16,col_l> x;
+    rt_bf<16,16,col_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_AB(c,x,y,c);
+#elif defined(BAD_AB_K)
+    rt_bf<16,16,row_l> x;
+    rt_bf<32,16,col_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_AB(c,x,y,c);
+#elif defined(BAD_ABt_LAYOUT)
+    rt_bf<16,16,col_l> x;
+    rt_bf<16,16,row_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_ABt(c,x,y,c);
+#elif defined(BAD_ABt_K)
+    rt_bf<16,16,row_l> x;
+    rt_bf<16,32,row_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_ABt(c,x,y,c);
+#elif defined(BAD_AtB_LAYOUT)
+    rt_bf<16,16,row_l> x;
+    rt_bf<16,16,col_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_AtB(c,x,y,c);
+#elif defined(BAD_AtB_K)
+    rt_bf<16,16,col_l> x;
+    rt_bf<32,16,col_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_AtB(c,x,y,c);
+#elif defined(BAD_AtBt_LAYOUT)
+    rt_bf<16,16,row_l> x;
+    rt_bf<16,16,row_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_AtBt(c,x,y,c);
+#elif defined(BAD_AtBt_K)
+    rt_bf<16,16,col_l> x;
+    rt_bf<16,32,row_l> y;
+    rt_fl<16,16,col_l> c;
+    mma_AtBt(c,x,y,c);
 #elif defined(BAD_LOAD_COORD)
     rt_bf<16,16> x;
     load(x,a,coord<rt_bf<16,32>>{1,2});

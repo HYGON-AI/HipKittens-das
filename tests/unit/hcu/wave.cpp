@@ -365,7 +365,355 @@ void test_fragments() {
     return;
 }
 
+// Logical order is checked separately from the physical lane-slot order.
+template<class T> using word = std::conditional_t<sizeof(T)==4,uint32_t,uint16_t>;
+
+template<class T> vector<T> patterns(int n) {
+    constexpr uint32_t tags[] = {0,0x80000000,0x7f800001,0xff812345,0x7fc12345,0xffc12345,
+                                 0x8000,0x7f81,0xff81,0x7fc5,0xffc1,0x7c01,0xfc03,0x7e01,0xfe05};
+    vector<T> data(n);
+    for (int i=0; i<n; ++i) {
+        uint32_t bits = i%256<int(std::size(tags)) ? tags[i%256] : 0x6ac9b53du*i;
+        data[i] = std::bit_cast<T>(word<T>(bits));
+    }
+    return data;
+}
+
+template<class T, int R, int C, class L>
+__device__ void dump_slots(word<T>* out, const rt<T,R,C,L>& x) {
+#pragma unroll
+    for (int i=0; i<R/16; ++i)
+#pragma unroll
+        for (int j=0; j<C/16; ++j)
+#pragma unroll
+            for (int s=0; s<4; ++s)
+                out[256*(i*(C/16)+j)+4*laneid()+s] = std::bit_cast<word<T>>(x.tiles[i][j].slot(s));
+    return;
+}
+
+template<class T, int R, int C, class L>
+__global__ void layouts(view<T> src, view<T> out, word<T>* raw) {
+    using Other = typename ducks::rt_layout::transpose<L>::type;
+    constexpr int n = R*C;
+    rt<T,R,C,L> x;
+    load(x,src,{0,0});
+    dump_slots(raw,x);
+    store(out,x,{0,0});
+    rt<T,R,C,Other> y;
+    swap_layout(y,x);
+    dump_slots(raw+n,y);
+    rt<T,R,C,L> restored;
+    swap_layout(restored,y);
+    dump_slots(raw+2*n,restored);
+    auto& flipped = swap_layout_inplace(x);
+    dump_slots(raw+3*n,flipped);
+    auto& original = swap_layout_inplace(flipped);
+    dump_slots(raw+4*n,original);
+    rt<T,C,R,Other> t;
+    transpose(t,original);
+    dump_slots(raw+5*n,t);
+    transpose(restored,t);
+    dump_slots(raw+6*n,restored);
+    rt<T,C,R,L> same;
+    transpose_sep(same,original);
+    dump_slots(raw+7*n,same);
+    transpose_sep(restored,same);
+    dump_slots(raw+8*n,restored);
+    if constexpr (R==C) {
+        transpose_inplace(restored);
+        dump_slots(raw+9*n,restored);
+        transpose_inplace(restored);
+        dump_slots(raw+10*n,restored);
+        // The inactive member supplies storage. transpose starts its lifetime.
+        union Storage { rt<T,R,C,L> in; rt<T,R,C,Other> result; };
+        Storage u{original};
+        transpose(u.result,u.in);
+        dump_slots(raw+11*n,u.result);
+        transpose(u.in,u.result);
+        dump_slots(raw+12*n,u.in);
+    }
+    return;
+}
+
+int logical_index(int k, int cols, bool column) {
+    int f=k/256, lane=k/4%64;
+    int x=lane%16, y=4*(lane/16)+k%4;
+    int row=16*(f/(cols/16))+(column?y:x);
+    int col=16*(f%(cols/16))+(column?x:y);
+    return row*cols+col;
+}
+
+template<class T, int R, int C, class L>
+void check_layouts() {
+    constexpr int n=R*C, stages=R==C?13:9;
+    auto data=patterns<T>(n);
+    buffer<T> src(data), out(n);
+    buffer<word<T>> raw(n*stages);
+    layouts<T,R,C,L><<<1,64>>>(src.matrix(R,C),out.matrix(R,C),raw.ptr);
+    finish();
+    auto slots=raw.read();
+    auto written=out.read();
+    for (int k=0; k<n; ++k) {
+        if (std::bit_cast<word<T>>(written[k])!=std::bit_cast<word<T>>(data[k]))
+            throw std::runtime_error("global store bit mismatch");
+        for (int i=0; i<stages; ++i) {
+            bool flip=i==1 || i==3 || i==5 || i==11;
+            bool trans=i==5 || i==7 || i==9 || i==11;
+            int j=logical_index(k,trans?R:C,std::is_same_v<L,col_l> != flip);
+            int pos=trans ? j%R*C+j/R : j;
+            if (slots[i*n+k]!=std::bit_cast<word<T>>(data[pos]))
+                throw std::runtime_error("layout stage "+std::to_string(i)+" slot "+std::to_string(k));
+        }
+    }
+    return;
+}
+
+// Exercise RNE in both halves of a pair. Same-type copies also preserve NaN payloads.
+template<class D, class S, class L>
+__global__ void copied(view<S> in, view<D> out) {
+    rt<S,32,16,L> src;
+    rt<D,32,16,L> dst;
+    load(src,in,{0,0});
+    const auto& read = src;
+    copy(subtile_inplace<16>(dst,1),subtile_inplace<16>(read,0));
+    copy(subtile_inplace<16>(dst,0),subtile_inplace<16>(read,1));
+    store(out,dst,{0,0});
+    return;
+}
+
+template<class T> T rounded(float x) {
+    if constexpr (std::is_same_v<T,bf16>) return quantize(x);
+    else if constexpr (std::is_same_v<T,half>) return std::bit_cast<half>(fp16_reference_bits(x));
+    else return x;
+}
+
+template<class D, class S, class L>
+void check_copy() {
+    auto data=patterns<S>(512);
+    if constexpr (!std::is_same_v<D,S>) {
+        constexpr float ties[]={1.00390625f,1.01171875f,1.00048828125f,1.00146484375f,
+                                -0.f,0x1p-24f,65504.f,65520.f};
+        for (int i=0; i<512; ++i)
+            data[i]=rounded<S>(i<8?ties[i]:(i-256)*0.137f);
+    }
+    buffer<S> src(data);
+    buffer<D> dst(512);
+    copied<D,S,L><<<1,64>>>(src.matrix(32,16),dst.matrix(32,16));
+    finish();
+    auto got=dst.read();
+    for (int i=0; i<512; ++i) {
+        auto x=data[i^256];
+        D ref;
+        if constexpr (std::is_same_v<D,S>) ref=x;
+        else ref=rounded<D>(expand(x));
+        if (std::bit_cast<word<D>>(got[i])!=std::bit_cast<word<D>>(ref))
+            throw std::runtime_error("copy / row slice at "+std::to_string(i));
+    }
+    return;
+}
+
+template<class T, class L>
+void test_registers() {
+    check_layouts<T,16,16,L>();
+    check_layouts<T,32,32,L>();
+    check_layouts<T,16,32,L>();
+    check_layouts<T,32,48,L>();
+    check_copy<bf16,T,L>();
+    check_copy<half,T,L>();
+    check_copy<float,T,L>();
+    return;
+}
+
+template<class T, class U, class L, int R, int C>
+__global__ void shared_io(view<U> src, uint16_t* raw) {
+    __shared__ st<T,R,C> sm;
+    rt<U,R,C,L> x;
+    load(x,src,{0,0});
+    store(sm,x);
+    __syncthreads();
+    for (int i=laneid(); i<R*C; i+=64) raw[i]=std::bit_cast<uint16_t>(sm.data[i]);
+    rt<T,R,C,col_l> y;
+    load(y,sm);
+    dump_slots(raw+R*C,y);
+    if constexpr (C==32) {
+        rt<T,16,16,col_l> sub;
+        load(sub,subtile_inplace<16,16>(sm,{1,1}));
+        dump_slots(raw+2*R*C,sub);
+        load(sub,st_subtile<st<T,R,C>,16,16>{sm,3,1});
+        dump_slots(raw+2*R*C+256,sub);
+    }
+    return;
+}
+
+template<class T, class U, class L, int R, int C>
+void check_shared() {
+    constexpr int n=R*C;
+    auto input=patterns<U>(n);
+    vector<uint16_t> expected(n);
+    for (int i=0; i<n; ++i) {
+        if constexpr (std::is_same_v<U,float>) {
+            input[i]=float(i-n/2)*0.127f;
+            expected[i]=std::bit_cast<uint16_t>(rounded<T>(input[i]));
+        } else expected[i]=std::bit_cast<uint16_t>(input[i]);
+    }
+    buffer<U> src(input);
+    buffer<uint16_t> out(2*n+512);
+    shared_io<T,U,L,R,C><<<1,64>>>(src.matrix(R,C),out.ptr);
+    finish();
+    auto got=out.read();
+    for (int i=0; i<n; ++i) {
+        int physical=C==32 ? i^((i/C/2%8)*4) : i;
+        if (got[physical]!=expected[i] || got[n+i]!=expected[logical_index(i,C,true)])
+            throw std::runtime_error("shared store / column load "+std::to_string(i));
+    }
+    if constexpr (C==32) {
+        for (int i=0; i<256; ++i) {
+            int j=logical_index(i,16,true), k=j/16*C+j%16;
+            if (got[2*n+i]!=expected[k+16*C+16] || got[2*n+256+i]!=expected[k+3*C+1])
+                throw std::runtime_error("shared offset column load "+std::to_string(i));
+        }
+    }
+    return;
+}
+
+template<class T, int R, int C>
+void shared_cases() {
+    check_shared<T,T,row_l,R,C>();
+    check_shared<T,T,col_l,R,C>();
+    check_shared<T,float,row_l,R,C>();
+    check_shared<T,float,col_l,R,C>();
+    return;
+}
+
+template<class T, bool At, bool Bt, int M, int N, int K>
+__global__ void product(view<T> a, view<T> b, view<float> initial, view<float> out, bool inplace) {
+    using A = std::conditional_t<At,rt<T,K,M,col_l>,rt<T,M,K,row_l>>;
+    using B = std::conditional_t<Bt,rt<T,N,K,row_l>,rt<T,K,N,col_l>>;
+    A x;
+    B y;
+    rt_fl<M,N,col_l> c,d;
+    load(x,a,{0,0});
+    load(y,b,{0,0});
+    load(c,initial,{0,0});
+    auto run = [&](auto& result) {
+        if constexpr (At && Bt) mma_AtBt(result,x,y,c);
+        else if constexpr (At) mma_AtB(result,x,y,c);
+        else if constexpr (Bt) mma_ABt(result,x,y,c);
+        else mma_AB(result,x,y,c);
+        store(out,result,{0,0});
+        return;
+    };
+    if (inplace) run(c);
+    else run(d);
+    return;
+}
+
+template<class T>
+vector<T> transposed(const vector<T>& src, int r, int c) {
+    vector<T> dst(r*c);
+    for (int i=0; i<r*c; ++i) dst[i%c*r+i/c]=src[i];
+    return dst;
+}
+
+template<class T, bool At, bool Bt, int M=32, int N=48, int K=32>
+void check_product() {
+    vector<T> a(M*K), b(N*K);
+    fill(a,b,K,2);
+    vector<float> init(M*N);
+    for (int i=0; i<M*N; ++i) init[i]=float(i%37-18)*0.0625f+0.03125f;
+    auto ref=reference(a,b,M,N,K,init);
+    buffer<T> x(At?transposed(a,M,K):a),y(Bt?b:transposed(b,N,K));
+    buffer<float> c(init);
+    for (bool inplace : {false,true}) {
+        buffer<float> out(vector<float>(M*N,NAN));
+        product<T,At,Bt,M,N,K><<<1,64>>>(x.matrix(At?K:M,At?M:K),y.matrix(Bt?N:K,Bt?K:N),
+                                          c.matrix(M,N),out.matrix(M,N),inplace);
+        finish();
+        std::cout<<"product "<<(At?"At":"A")<<(Bt?"Bt":"B")<<" inplace="<<inplace;
+        compare(out.read(),ref,N,false);
+    }
+    return;
+}
+
+// GQA fragment dataflow without softmax: S=K Q^T, O^T=V^T round(S).
+template<class T>
+__global__ void attention_tiles(view<T> q, view<T> k, view<T> v, view<float> out) {
+    __shared__ st<T,32,64> sm;
+    for (int i=laneid(); i<32*64; i+=64) sm.data[i]=v[{i/64,i%64}];
+    __syncthreads();
+    rt<T,32,64> q0,k0;
+    rt<T,64,32,col_l> qt,kt;
+    load(q0,q,{0,0});
+    load(k0,k,{0,0});
+    transpose(qt,q0);
+    transpose(kt,k0);
+    rt_fl<32,32,col_l> scores;
+    zero(scores);
+    mma_AtB(scores,kt,qt,scores);
+    rt<T,32,32,col_l> p;
+    copy(p,scores);
+    rt<T,32,64,col_l> values;
+    load(values,sm);
+    rt_fl<64,32,col_l> sum;
+    zero(sum);
+#pragma unroll
+    for (int i=0; i<2; ++i)
+        mma_AtB(sum,subtile_inplace<16>(values,i),subtile_inplace<16>(p,i),sum);
+    rt_fl<32,64,row_l> result;
+    transpose(result,sum);
+    store(out,result,{0,0});
+    return;
+}
+
+template<class T>
+void check_attention_tiles() {
+    vector<T> q(2048), k(2048), v(2048);
+    std::mt19937 gen(7);
+    for (auto* a : {&q,&k,&v})
+        for (auto& value : *a) value=rounded<T>((int(gen()%49)-24)/16.f);
+    auto scores=reference(q,k,32,32,64);
+    vector<T> p(1024);
+    for (int i=0; i<1024; ++i) p[i]=rounded<T>(scores[i]);
+    auto ref=reference(p,transposed(v,32,64),32,64,32);
+    buffer<T> x(q), y(k), z(v);
+    buffer<float> out(vector<float>(2048,NAN));
+    attention_tiles<T><<<1,64>>>(x.matrix(32,64),y.matrix(32,64),z.matrix(32,64),out.matrix(32,64));
+    finish();
+    std::cout<<"GQA tiles Q,K,V=32x64";
+    compare(out.read(),ref,64,false);
+    return;
+}
+
+template<class T>
+void test_products() {
+    std::cout<<(std::is_same_v<T,half>?"FP16":"BF16")<<" shared and matrix products\n";
+    shared_cases<T,16,16>();
+    shared_cases<T,32,32>();
+    shared_cases<T,64,32>();
+    check_product<T,false,false>();
+    check_product<T,false,true>();
+    check_product<T,true,false>();
+    check_product<T,true,true>();
+    check_attention_tiles<T>();
+    return;
+}
+
+void test_tile_ops() {
+    test_registers<bf16,row_l>();
+    test_registers<bf16,col_l>();
+    test_registers<half,row_l>();
+    test_registers<half,col_l>();
+    test_registers<float,row_l>();
+    test_registers<float,col_l>();
+    std::cout<<"PASS layouts=24 copies=18\n";
+    test_products<bf16>();
+    test_products<half>();
+    std::cout<<"PASS shared_io=24 products=16 GQA=2\n";
+    return;
+}
+
 int main() try {
+    test_tile_ops();
 #ifdef KITTENS_GFX936
     test_exchange();
     test_device_bits();

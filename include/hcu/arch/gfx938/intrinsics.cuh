@@ -46,6 +46,10 @@ __device__ inline uint32_t bf16_pair_bits(float x, float y) {
 #endif
 }
 
+__device__ inline uint32_t shuffle_word(uint32_t word, int lane) {
+    return __shfl(word,lane,64);
+}
+
 __device__ inline uint32_t swap_neighbor_lanes(uint32_t u) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_mov_dpp(u, 0xb1, 15, 15, false);

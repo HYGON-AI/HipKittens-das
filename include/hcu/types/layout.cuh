@@ -6,7 +6,13 @@
 
 namespace kittens {
 namespace ducks {
-namespace rt_layout { struct row {}; struct col {}; }
+namespace rt_layout {
+struct row {};
+struct col {};
+template<class L> struct transpose;
+template<> struct transpose<row> { using type = col; };
+template<> struct transpose<col> { using type = row; };
+} // namespace rt_layout
 namespace st_layout { struct row {}; }
 struct default_type {};
 } // namespace ducks
