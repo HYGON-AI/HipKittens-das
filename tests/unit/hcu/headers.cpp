@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#include "kernels/hcu/rotary/kernel.cuh"
+#include "kernels/hcu/softmax/kernel.cuh"
+#include "kernels/hcu/layernorm/kernel.cuh"
 #ifdef FP16_FIRST
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"

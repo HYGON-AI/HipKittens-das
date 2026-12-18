@@ -1,6 +1,6 @@
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。另提供 RoPE、Softmax、RMSNorm 和 LayerNorm 前向算子。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ python3 kernels/hcu/gemm/bf16fp32/test_tails.py
 python3 kernels/hcu/gemm/fp16fp32/test_tails.py
 ```
 
-- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。只有一张可见卡时跳过跨卡用例。
+- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。同时测试独立程序 `ops` 与扩展 `tk_ops.so` 的四个前向算子。只有一张可见卡时跳过跨卡用例。
 - [尾块测试](kernels/hcu/gemm/bf16fp32/test_tails.py) 单独运行，验证小整数、随机 BF16 和 FP16、不同存储偏移、非默认 stream、NaN 守卫与重复写回。
 - `make upstream` 和 `make upstream-fp16` 分别运行上游 7 组数值回归。原始 `allclose(rtol=1e-2)` 对近零值敏感，另列 `atol=0.01` 诊断。原始判据失败时命令返回非零。
 - `bash tests/validate.sh` 强制重编并记录环境、反汇编、依赖及项目必测结果，再运行上游回归。日志写入 `build/$HCU_ARCH/`，重新运行前请备份需要保留的旧日志。
@@ -35,6 +35,7 @@ make -j4 headers unit standalone
 "build/$HCU_ARCH/wave"
 "build/$HCU_ARCH/gemm"
 "build/$HCU_ARCH/gemm_fp16"
+"build/$HCU_ARCH/ops"
 ```
 
 ## Python 调用
@@ -54,6 +55,36 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 ```
 
 三个参数均为同卡、连续的二维张量，必须同为 `torch.bfloat16` 或同为 `torch.float16`，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
+
+## RoPE、Softmax 和归一化
+
+独立扩展 `tk_ops.so` 与 `tk_kernel.so` 可在同一进程中使用。所有参数张量必须连续、同卡且同为 BF16 或 FP16，包含系数表、权重和偏置。各接口异步覆盖调用方分配的输出，返回 `None`。输出不能与任何输入或另一输出重叠，包括原位调用。16 B 对齐的读写走向量路径，其余使用标量。内部统计量与运算使用 FP32，结果按最近偶数舍入。
+
+| Python 接口 | 形状与语义 |
+|---|---|
+| `dispatch_rotary(x, cos, sin, out)` | `[B,H,N,D]`，D 为 16 至 256 的 16 倍数。两表均为 `[N_cs,h]`，`N_cs >= N`、`1 <= h <= D/2`。每个头按序列位置取表，前两段各 h 个元素按 `(u*cos-v*sin, v*cos+u*sin)` 旋转，剩余元素逐位复制。h 非 8 倍数时走标量 |
+| `dispatch_softmax(x, out)` | 最后一维 D 为 16 至 4096 的 16 倍数。逐行减最大值后取指数并归一化，全负无穷行输出 NaN |
+| `dispatch_rmsnorm(x, weight, out, eps=1e-5, residual=None, out_resid=None)` | `v * rsqrt(mean(v²)+eps) * weight`，权重为 `[D]` |
+| `dispatch_layernorm(x, weight, bias, out, eps=1e-5, residual=None, out_resid=None)` | 先将 v 减去行均值，再按中心化后的均方值归一化，乘权重并加 `[D]` 偏置 |
+
+Softmax 和归一化接受 2 至 4 维张量，支持任意合法正行数，归一化的 D 为 16 至 8192 的 16 倍数。维度和展平行数须在正 int 范围内，发射网格不超过 `INT_MAX`。归一化要求有限正 eps。没有残差时 v 为 x。提供同形状残差时，FP32 相加后先舍入到输入类型得到 v，再转 FP32 做归一化。可选的 `out_resid` 仅在提供残差时合法，保存同一个 v。无 dropout。
+
+```python
+import torch
+import tk_ops
+
+x = torch.randn(2, 3, 17, 128, dtype=torch.float16, device="cuda")
+y = torch.empty_like(x)
+w = x.new_ones(128)
+r = torch.randn_like(x)
+saved = torch.empty_like(x)
+tk_ops.dispatch_rotary(x, x.new_ones(17, 64), x.new_zeros(17, 64), y)
+tk_ops.dispatch_softmax(x, y)
+tk_ops.dispatch_rmsnorm(x, w, y, residual=r, out_resid=saved)
+tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
+```
+
+纯 HIP C++20 入口见 [rotary](kernels/hcu/rotary/kernel.cuh)、[softmax](kernels/hcu/softmax/kernel.cuh) 和 [layernorm / rmsnorm](kernels/hcu/layernorm/kernel.cuh)。用 `hk_ops::tensor<T>{ptr, {rows, cols}}` 描述当前设备的连续存储，可传第三个参数指定元素步长供校验。各命名空间的 `launch` 参数顺序同 Python，末尾可传同卡 `hipStream_t`，默认空流。调用方负责存储和 stream 的生命周期，详见 [独立测试](kernels/hcu/ops/standalone.cpp) 和 [Python 测试](kernels/hcu/ops/test.py)。
 
 ## Wave64 寄存器与共享向量
 
@@ -78,7 +109,7 @@ __device__ inline void center_rows(X& x) {
 }
 ```
 
-`load<Axis>` / `store<Axis>` 的 tile 行轴可选 0、1、2，默认 2，列轴固定为 3。向量坐标只按长度缩放最后一维。单 wave RoPE、Softmax、RMSNorm 和 LayerNorm 示例位于 [wave 单测](tests/unit/hcu/wave.cpp)，当前 Python 模块只提供 GEMM。
+`load<Axis>` / `store<Axis>` 的 tile 行轴可选 0、1、2，默认 2，列轴固定为 3。向量坐标只按长度缩放最后一维。单 wave RoPE、Softmax、RMSNorm 和 LayerNorm 示例位于 [wave 单测](tests/unit/hcu/wave.cpp)。
 
 ## C++ 接口与派发
 

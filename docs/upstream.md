@@ -14,9 +14,12 @@
 | `include/cdna3/ops/warp/shared/tile/`、`include/cdna3/ops/{warp,group}/memory/tile/` | [协作加载](../include/hcu/ops/group/memory/tile/global_to_shared.cuh)、[共享块读取](../include/hcu/ops/warp/memory/tile/shared_to_register.cuh)、[寄存器读写](../include/hcu/ops/warp/memory/tile/global_to_register.cuh) | 普通指针访存，支持 4 wave 协作、整块及子块行列布局读取、行列布局写回共享 tile，按各输入对齐情况选择向量或标量搬运 |
 | `analysis/bf16_gemm/mi325x/kernel_1024.cpp`、`kernels/cdna4/gemm/bf16fp32/` | [BF16](../kernels/hcu/gemm/bf16fp32/kernel.cuh)、[FP16](../kernels/hcu/gemm/fp16fp32/kernel.cuh)、[大块](../kernels/hcu/gemm/shared/block.cuh)、[尾块](../kernels/hcu/gemm/shared/masked.cuh) | 保留三参数调用和上游 7 组数值测试。两种输入类型共用 64²、128²、256×128 整块和确定性 Split-K，按目标选择缓冲、写回和网格分组。任一维有尾块时整次调用采用单缓冲掩码路径 |
 | `include/pyutils/pyutils.cuh`、`kernels/cdna4/epilogue_fusion/` | [张量与设备检查](../include/pyutils/pyutils.cuh)、[绑定](../kernels/hcu/gemm/bf16fp32/binding.cpp) | 检查 dtype、形状、连续性、同卡与输出重叠，使用当前 stream 并恢复调用方设备 |
+| `kernels/cdna4/rotary/kernel.cpp` | [RoPE](../kernels/hcu/rotary/kernel.cuh) | 分半旋转，动态头长、表长和部分旋转，按序列位置取表，保留尾部位模式 |
+| `kernels/cdna4/softmax/kernel.cpp` | [Softmax](../kernels/hcu/softmax/kernel.cuh)、[行归约](../kernels/hcu/ops/rows.cuh) | 16 lane、wave64 与多 wave 分工。FP32 最大值与指数和，支持任意合法行数 |
+| `kernels/cdna{3,4}/layernorm/kernel.cpp` | [LayerNorm 与 RMSNorm](../kernels/hcu/layernorm/kernel.cuh)、[独立绑定](../kernels/hcu/ops/binding.cpp) | 去掉随机 dropout，提供可选残差。先舍入残差和再归一化，统计量使用 FP32。复用 wave64 向量，在 [Python 测试](../kernels/hcu/ops/test.py) 中对照 PyTorch |
 
 gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 在整个 K 循环保持原生布局，写回前转换一次。gfx938 使用带 `lit lts` 修饰符的 MMAC，直接按列布局累加。两种架构共用尾块边界判断、正零填充和受保护写回。
 
 FP16 路径在本工程的 BF16 流水线基础上扩展，以 FP32 寄存器累加，使用最近偶数舍入写回。两种类型由同一 Python 扩展按输入类型分派，并共用有界工作区。
 
-当前独立算子和 Python 入口限于 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
+GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
