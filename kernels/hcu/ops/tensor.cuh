@@ -21,7 +21,8 @@ inline void require(bool ok, const char* reason) {
 // Non-owning dense view. The default constructor represents an omitted argument.
 template<class T>
 class tensor {
-    static_assert(std::is_same_v<T,kittens::bf16> || std::is_same_v<T,kittens::half>);
+    static_assert(std::is_same_v<T,kittens::bf16> || std::is_same_v<T,kittens::half> ||
+                  std::is_same_v<T,float>);
     T* ptr_ = nullptr;
     std::array<int,4> shape_{};
     int rank_ = 0;
@@ -62,7 +63,8 @@ public:
 namespace detail {
 template<class T>
 inline bool validate(hipStream_t stream, std::initializer_list<tensor<T>> inputs,
-                     std::initializer_list<tensor<T>> outputs) {
+                     std::initializer_list<tensor<T>> outputs, tensor<float> lse={}) {
+    static_assert(!std::is_same_v<T,float>,"FP32 is reserved for attention LSE");
     int device;
     HK_CHECK(hipGetDevice(&device));
     if (stream) {
@@ -76,20 +78,22 @@ inline bool validate(hipStream_t stream, std::initializer_list<tensor<T>> inputs
     require(arch.substr(0,arch.find(':'))==kittens::arch::target && prop.warpSize==64,
             "device architecture mismatch");
     bool aligned=true;
-    for (auto list : {inputs,outputs}) {
-        for (auto& t : list) {
-            if (!t) continue;
-            hipPointerAttribute_t attr{};
-            HK_CHECK(hipPointerGetAttributes(&attr,t.data()));
-            require(attr.type==hipMemoryTypeDevice && attr.device==device,"expected same GPU storage");
-            hipDeviceptr_t base{};
-            size_t bytes;
-            HK_CHECK(hipMemGetAddressRange(&base,&bytes,t.data()));
-            require(t.bytes()<=bytes && t.address()-uintptr_t(base)<=bytes-t.bytes(),
-                    "tensor exceeds allocation");
-            aligned &= t.address()%16==0;
-        }
-    }
+    auto check=[&](const auto& t) {
+        if (!t) return;
+        hipPointerAttribute_t attr{};
+        HK_CHECK(hipPointerGetAttributes(&attr,t.data()));
+        require(attr.type==hipMemoryTypeDevice && attr.device==device,"expected same GPU storage");
+        hipDeviceptr_t base{};
+        size_t bytes;
+        HK_CHECK(hipMemGetAddressRange(&base,&bytes,t.data()));
+        require(t.bytes()<=bytes && t.address()-uintptr_t(base)<=bytes-t.bytes(),
+                "tensor exceeds allocation");
+        aligned &= t.address()%16==0;
+        return;
+    };
+    for (auto& x : inputs) check(x);
+    for (auto& y : outputs) check(y);
+    check(lse);
     auto separate=[](auto& a, auto& b) {
         require(!a || !b || a.address()+a.bytes()<=b.address() ||
                 b.address()+b.bytes()<=a.address(),"output buffers must not overlap");
@@ -99,6 +103,8 @@ inline bool validate(hipStream_t stream, std::initializer_list<tensor<T>> inputs
         for (auto& x : inputs) separate(x,y);
         for (auto& z : outputs) if (&z!=&y) separate(z,y);
     }
+    for (auto& x : inputs) separate(x,lse);
+    for (auto& y : outputs) separate(y,lse);
     return aligned;
 }
 } // namespace detail

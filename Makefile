@@ -5,7 +5,7 @@
 include make/hcu.mk
 FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
-OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh)
+OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh attn/kernel.cuh)
 GEMM_HEADERS := $(wildcard kernels/hcu/gemm/*/*.cuh)
 .PHONY: all headers unit standalone python check upstream upstream-fp16
 all: headers unit standalone

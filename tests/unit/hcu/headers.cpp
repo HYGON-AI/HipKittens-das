@@ -5,6 +5,7 @@
 #include "kernels/hcu/rotary/kernel.cuh"
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"
+#include "kernels/hcu/attn/kernel.cuh"
 #ifdef FP16_FIRST
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
@@ -12,6 +13,12 @@
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #endif
+
+void smoke_attention(hk_ops::tensor<kittens::bf16> q, hk_ops::tensor<kittens::bf16> out,
+                     hk_ops::tensor<float> lse, hipStream_t stream) {
+    hk_ops::attention::launch(q,q,q,out,true,0,std::nullopt,lse,stream);
+    return;
+}
 
 void smoke_gemm(hk_gemm::matrix a, hk_gemm::matrix b, hk_gemm::matrix c,
                 hk_gemm::hf_matrix x, hk_gemm::hf_matrix y, hk_gemm::hf_matrix z,

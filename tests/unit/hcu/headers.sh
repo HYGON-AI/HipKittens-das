@@ -11,7 +11,7 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel; do
+for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/kernel; do
     echo "#include \"kernels/hcu/$header.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent $header"

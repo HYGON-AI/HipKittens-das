@@ -6,6 +6,7 @@ import math
 
 import torch
 import torch.nn.functional as F
+from tk_ops import dispatch_attention as attention
 from tk_ops import dispatch_layernorm as layer, dispatch_rmsnorm as rms
 from tk_ops import dispatch_rotary as rope, dispatch_softmax as softmax
 
@@ -161,6 +162,80 @@ def invalid(dtype, cross):
     return len(calls)
 
 
+def attention_ref(q, k, v, causal=False, offset=0, scale=None):
+    ratio = q.size(2) // k.size(2)
+    keys, values = [x.float().transpose(1, 2).repeat_interleave(ratio, 1) for x in (k, v)]
+    scores = q.float().transpose(1, 2) @ keys.transpose(-1, -2)
+    scores *= q.size(-1)**-0.5 if scale is None else scale
+    if causal:
+        cutoff = torch.arange(q.size(1), device=q.device)[:, None] + offset
+        scores.masked_fill_(torch.arange(k.size(1), device=q.device) > cutoff, -math.inf)
+    probs = scores.softmax(-1).nan_to_num(0)
+    return (probs @ values).transpose(1, 2), scores.logsumexp(-1)
+
+
+def attentions(dtype, pad):
+    count = 0
+    for d in (32, 64, 128, 256):
+        for n, m, heads, offset, scale in (
+                (17, 33, 4, None, None), (33, 17, 2, 0, None), (65, 37, 1, -28, -0.25),
+                (1, 33, 1, 32, 0.), (17, 37, 2, -(2**31), 1.), (33, 17, 4, 2**31-1, 0.125)):
+            q = sample((2, n, 4, d), dtype, pad)
+            k, v = [sample((2, m, heads, d), dtype, pad) for _ in range(2)]
+            y = Guard(q.shape, dtype, pad)
+            z = Guard((2, 4, 1, n) if pad == 17 else (2, 4, n), torch.float32, pad)
+            args = offset is not None, offset or 0, scale
+            ref, log = attention_ref(q, k, v, *args)
+            for step in range(10):
+                attention(q, k, v, y.value.fill_(math.nan), *args, lse=z.value.fill_(math.nan))
+                if not step:
+                    first, lse = y.value.clone(), z.value.clone()
+                    diff = (first.float() - ref).norm()
+                    assert diff <= (0.009 if dtype == torch.bfloat16 else 0.002) * ref.norm()
+                    assert (first.transpose(1, 2)[log.isneginf()] == 0).all()
+                    torch.testing.assert_close(lse.view_as(log), log, atol=3e-4, rtol=0)
+                y.check(first, exact=True)
+                z.check(lse, exact=True)
+            count += 1
+    return count
+
+
+def reject_attention(dtype, cross):
+    q = sample((1, 17, 4, 32), dtype, 24)
+    k = sample((1, 33, 2, 32), dtype, 24)
+    v = torch.randn_like(k)
+    y, z = Guard(q.shape, dtype, 24), Guard((1, 4, 17), torch.float32, 17)
+    args = dict(q=q, k=k, v=v, out=y.value, lse=z.value)
+    tests = [dict(q=q[0]), dict(q=q[:, :0]), dict(q=q.transpose(1, 2)), dict(k=q),
+             dict(v=k.float()), dict(v=torch._neg_view(v)), dict(out=q), dict(out=q.float()),
+             dict(lse=z.value.half()), dict(lse=z.value.transpose(1, 2)),
+             dict(lse=torch._neg_view(z.value)), dict(lse=z.value.view(1, 17, 4)),
+             dict(causal_offset=1), dict(scale=math.inf), dict(scale=-math.inf), dict(scale=math.nan)]
+    for t in (q, k, v, y.value):
+        tests.append(dict(lse=t.view(torch.float32).flatten()[1:69].view(1, 4, 17)))
+    bad = sample((1, 17, 4, 48), dtype, 24)
+    heads = sample((1, 17, 3, 32), dtype, 24)
+    tests.extend([dict(q=bad, k=bad, v=bad, out=torch.empty_like(bad)), dict(k=heads, v=heads)])
+    if cross:
+        tests.extend([dict(lse=z.value.to("cuda:1")), dict(k=k.to("cuda:1"))])
+    for change in tests:
+        call = {**args, **change}
+        storage = [q, k, v, y.buf, z.buf, call["out"], call["lse"]]
+        before = [t.clone() for t in storage]
+        device = torch.cuda.current_device()
+        try:
+            attention(**call)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("attention accepted invalid arguments")
+        assert torch.cuda.current_device() == device
+        for x, old in zip(storage, before):
+            assert torch.equal(x.resolve_neg().contiguous().view(torch.int16),
+                               old.contiguous().view(torch.int16))
+    return len(tests)
+
+
 def repeat(dtype):
     # Independently offset the outputs to exercise dispatch on mixed alignment.
     x = sample((1, 3, 17, 2048), dtype, 24)
@@ -198,12 +273,13 @@ def streams(cross):
                     x, r = [sample((1, 2, 33, 128), t, 0) for _ in range(2)]
                     w = sample((128,), t, 0)
                     c = sample((33, 64), t, 0)
-                    y = [torch.empty_like(x) for _ in range(4)]
+                    y = [torch.empty_like(x) for _ in range(5)]
                 torch.cuda.set_device(0)
                 rope(x, c, c, y[0])
                 softmax(x, y[1])
                 rms(x, w, y[2], residual=r)
                 layer(x, w, w, y[3])
+                attention(x, x, r, y[4])
                 assert torch.cuda.current_device() == 0 and torch.cuda.current_stream(i) == st
                 if i:
                     try:
@@ -220,7 +296,11 @@ def streams(cross):
                     torch.softmax(x.float(), -1),
                     F.rms_norm((x+r).float(), (128,), w.float(), 1e-5),
                     F.layer_norm(x.float(), (128,), w.float(), w.float(), 1e-5)]
+            refs.append(attention_ref(x, x, r)[0])
             for actual, ref in zip(y, refs):
+                if actual is y[4]:
+                    assert (actual.float()-ref).norm() <= 0.009 * ref.norm()
+                    continue
                 torch.testing.assert_close(actual, ref.to(x.dtype), rtol=0.016, atol=0.001)
     finally:
         for st in saved:
@@ -235,6 +315,8 @@ if __name__ == "__main__":
     multi = torch.cuda.device_count() >= 2
     for dt in (torch.float16, torch.bfloat16):
         repeat(dt)
+        print("PASS attention", dt, sum(attentions(dt, p) for p in (24, 17)),
+              "repeat=10 rejected", reject_attention(dt, multi))
         counts = [sum(fn(dt, pad) for pad in (24, 17))
                   for fn in (rotations, probabilities, normalization)]
         print("PASS", dt, "repeat=10 rotary softmax norm", counts, "rejected", invalid(dt, multi))
