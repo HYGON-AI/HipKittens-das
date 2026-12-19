@@ -4,8 +4,10 @@
 #include "kernels/hcu/rotary/kernel.cuh"
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"
+#include "kernels/hcu/attn/kernel.cuh"
 #include "tests/common/test.hpp"
 #include <cstring>
+#include <tuple>
 
 namespace {
 using namespace test;
@@ -111,6 +113,42 @@ void check(int d, int pad, hipStream_t st) {
     return;
 }
 
+// Uniform logits give an analytic reference for every prefix, including
+// negative offsets. Values encode both the KV head and feature coordinate.
+template<class T>
+void check_attention(int d, int pad, int hk, bool causal, int offset, hipStream_t st) {
+    constexpr int n=17, m=37, h=4;
+    const int size=n*h*d;
+    vector<T> x(size+2*pad,quant<T>(0)), data(m*hk*d+2*pad,quant<T>(0));
+    vector<T> blank(size+2*pad,quant<T>(-123));
+    vector<float> logs(n*h+2*pad,-123);
+    for (int i=0; i<m*hk*d; ++i) data[pad+i]=quant<T>(float(i%(hk*d)%127)/128);
+    for (int i=0; i<size; ++i) blank[pad+i]=quant<T>(NAN);
+    for (int i=0; i<n*h; ++i) logs[pad+i]=NAN;
+    buffer<T> a(x), b(data), y(blank);
+    buffer<float> l(logs);
+    tensor<T> q{a.ptr+pad,{1,n,h,d}}, k{b.ptr+pad,{1,m,hk,d}}, o{y.ptr+pad,{1,n,h,d}};
+    tensor<float> z=pad==17 ? tensor<float>{l.ptr+pad,{1,h,1,n}} : tensor<float>{l.ptr+pad,{1,h,n}};
+    vector<double> gold(size);
+    for (int i=0; i<n; ++i) {
+        int count=causal ? int(std::clamp<int64_t>(int64_t(i)+offset+1,0,m)) : m;
+        for (int j=0; j<h; ++j) {
+            logs[pad+j*n+i]=count ? std::log(float(count)) : -INFINITY;
+            for (int f=0; f<d; ++f)
+                gold[(i*h+j)*d+f]=count ? expand(data[pad+(j/(h/hk))*d+f]) : 0;
+        }
+    }
+    attention::launch(q,k,k,o,causal,offset,std::nullopt,z,st);
+    HK_CHECK(hipStreamSynchronize(st));
+    compare(y,pad,gold,true);
+    auto actual=l.read();
+    for (size_t i=0; i<logs.size(); ++i)
+        if (actual[i]!=logs[i] && !(std::isfinite(logs[i]) && std::abs(actual[i]-logs[i])<1e-5f))
+            throw std::runtime_error("attention LSE or guard mismatch");
+    ++passed;
+    return;
+}
+
 template<class T>
 void invalid() {
     using V=tensor<T>;
@@ -138,6 +176,16 @@ void invalid() {
     reject([&]{ rmsnorm::launch(x,w,y,1e-5f,V{},y); });
     reject([&]{ layernorm::launch(x,w,w,y,1e-5f,x,V{dst.ptr+18,{2,128}}); });
     reject([&]{ rotary::launch(x,w,w,y); });
+    V q{input.ptr,{1,2,4,32}}, o{dst.ptr,{1,2,4,32}}, k{input.ptr,{1,2,3,32}};
+    reject([&]{ attention::launch(q,k,k,o); });
+    reject([&]{ attention::launch(q,q,q,q); });
+    reject([&]{ attention::launch(q,q,q,V{input.ptr+1,{1,2,4,32}}); });
+    reject([&]{ attention::launch(q,q,q,o,false,1); });
+    reject([&]{ attention::launch(q,q,q,o,true,INT_MIN,NAN); });
+    reject([&]{ attention::launch(q,q,q,o,true,INT_MAX,INFINITY); });
+    for (auto ptr : {dst.ptr,input.ptr,input.ptr+1})
+        reject([&]{ attention::launch(q,q,q,o,false,0,1.f,{reinterpret_cast<float*>(ptr),{1,4,2}}); });
+    reject([&]{ attention::launch(q,q,q,o,true,0,1.f,{reinterpret_cast<float*>(dst.ptr+256),{1,2,4}}); });
     return;
 }
 } // namespace
@@ -149,6 +197,12 @@ int main() try {
         check<bf16>(d,pad,pad==17 ? st : nullptr);
         check<half>(d,pad,pad==17 ? st : nullptr);
     }
+    for (int d : {32,64,128,256}) for (int pad : {24,17})
+        for (auto [heads,causal,offset] : {std::tuple{4,false,0},{2,true,0},{1,true,20},
+                                           {1,true,-5},{2,true,INT_MIN},{4,true,INT_MAX}}) {
+            check_attention<bf16>(d,pad,heads,causal,offset,st);
+            check_attention<half>(d,pad,heads,causal,offset,st);
+        }
     invalid<bf16>();
     invalid<half>();
     HK_CHECK(hipStreamDestroy(st));

@@ -1,6 +1,6 @@
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。另提供 RoPE、Softmax、RMSNorm 和 LayerNorm 前向算子。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。另提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ python3 kernels/hcu/gemm/bf16fp32/test_tails.py
 python3 kernels/hcu/gemm/fp16fp32/test_tails.py
 ```
 
-- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。同时测试独立程序 `ops` 与扩展 `tk_ops.so` 的四个前向算子。只有一张可见卡时跳过跨卡用例。
+- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。同时测试独立程序 `ops` 与扩展 `tk_ops.so` 的五个前向算子。只有一张可见卡时跳过跨卡用例。
 - [尾块测试](kernels/hcu/gemm/bf16fp32/test_tails.py) 单独运行，验证小整数、随机 BF16 和 FP16、不同存储偏移、非默认 stream、NaN 守卫与重复写回。
 - `make upstream` 和 `make upstream-fp16` 分别运行上游 7 组数值回归。原始 `allclose(rtol=1e-2)` 对近零值敏感，另列 `atol=0.01` 诊断。原始判据失败时命令返回非零。
 - `bash tests/validate.sh` 强制重编并记录环境、反汇编、依赖及项目必测结果，再运行上游回归。日志写入 `build/$HCU_ARCH/`，重新运行前请备份需要保留的旧日志。
@@ -85,6 +85,30 @@ tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
 ```
 
 纯 HIP C++20 入口见 [rotary](kernels/hcu/rotary/kernel.cuh)、[softmax](kernels/hcu/softmax/kernel.cuh) 和 [layernorm / rmsnorm](kernels/hcu/layernorm/kernel.cuh)。用 `hk_ops::tensor<T>{ptr, {rows, cols}}` 描述当前设备的连续存储，可传第三个参数指定元素步长供校验。各命名空间的 `launch` 参数顺序同 Python，末尾可传同卡 `hipStream_t`，默认空流。调用方负责存储和 stream 的生命周期，详见 [独立测试](kernels/hcu/ops/standalone.cpp) 和 [Python 测试](kernels/hcu/ops/test.py)。
+
+## FlashAttention / GQA 前向
+
+`tk_ops.dispatch_attention(q, k, v, out, causal=False, causal_offset=0, scale=None, lse=None)`
+在输入设备当前流异步写入 `out` 和可选的 `lse`，返回 `None`。
+[纯 HIP C++20 入口](kernels/hcu/attn/kernel.cuh) 为
+`hk_ops::attention::launch(q,k,v,out,causal,causal_offset,scale,lse,stream)`。
+前四项为 `hk_ops::tensor<T>`。可省略末尾的可选参数，默认值为 `false`、`0`、`std::nullopt`、空 `tensor<float>` 和 `nullptr`。
+
+- Q、O 为 `[B,Nq,H,D]`，K、V 为 `[B,Nkv,Hkv,D]`。四者同为 BF16 或 FP16。D 可取 32、64、128、256。H 是 Hkv 的正整数倍，查询头 h 读取键值头 `h / (H / Hkv)`（整除），支持 MHA、GQA 和 MQA。
+- 可选 FP32 LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`，保存自然对数底的 log-sum-exp。所有张量必须连续、同卡、自然对齐，禁止负视图位，输出与任何输入或其他输出不得重叠。维度均为正，序列长度最多 `2^28`，展平行数和网格块数不超过 `INT_MAX`。
+- 默认缩放系数为 `1/sqrt(D)`，也可传有限正数、负数或零。要求输入、FP32 点积和缩放后的分数（含以 2 为底的指数换算）有限。快速最大值和概率舍入仅面向有限分数与内部负无穷掩码，不保证 NaN、Inf 传播或 FP32 溢出行为。
+- 因果模式保留 `k_idx <= q_idx + causal_offset`，默认左上对齐。传 `Nkv-Nq` 即右下对齐。偏移按有符号 64 位裁剪至 `[-Nq,Nkv]`。全掩码行输出零和负无穷 LSE。非因果调用要求偏移为零。每块均按新行最大值重缩放历史累加量，无 dropout。
+
+```python
+import torch
+import tk_ops
+
+q = torch.randn(1, 17, 8, 128, dtype=torch.bfloat16, device="cuda")
+k, v = [torch.randn(1, 65, 2, 128, dtype=q.dtype, device=q.device) for _ in range(2)]
+out = torch.empty_like(q)
+lse = torch.empty(1, 8, 17, device=q.device, dtype=torch.float32)
+tk_ops.dispatch_attention(q, k, v, out, causal=True, causal_offset=65-17, lse=lse)
+```
 
 ## Wave64 寄存器与共享向量
 

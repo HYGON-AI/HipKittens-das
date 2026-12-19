@@ -1339,9 +1339,163 @@ template<class T> void check_chains() {
     return;
 }
 
+template<class T, class L>
+__global__ void masks(view<T> input, view<T> output, const int* cuts) {
+    int b=blockIdx.x, op=b%8, cut=cuts[b/16];
+    rt<T,32,32,L> x;
+    load(x,input,{0,0});
+    auto apply = [&](auto&& dst, const auto& src, auto... value) {
+        switch (op) {
+        case 0: make_causal(dst,src,value...); break;
+        case 1: make_causal_t(dst,src,value...); break;
+        case 2: tril(dst,src,cut,value...); break;
+        case 3: triu(dst,src,cut,value...); break;
+        case 4: right_fill(dst,src,cut,value...); break;
+        case 5: left_fill(dst,src,cut,value...); break;
+        case 6: upper_fill(dst,src,cut,value...); break;
+        case 7: lower_fill(dst,src,cut,value...); break;
+        }
+    };
+    if (b&8) {
+        apply(subtile_inplace<16>(x,1),subtile_inplace<16>(x,1),-INFINITY);
+    } else {
+        rt<T,16,32,L> src,dst;
+        load(src,input,{1,0});
+        apply(dst,src);
+        copy(subtile_inplace<16>(x,1),dst);
+    }
+    store(output,x,{b,0});
+    return;
+}
+
+template<class T, class L> void check_masks() {
+    vector<int> cuts={-2147483647-1,2147483647};
+    for (int i=-33;i<=33;++i) cuts.push_back(i);
+    vector<T> src(1024);
+    for (int i=0;i<1024;++i) src[i]=rounded<T>(float(i%127+1));
+    const int blocks=16*int(cuts.size());
+    buffer<T> x(src), y(1024*blocks);
+    buffer<int> bounds(cuts);
+    masks<T,L><<<blocks,64>>>(x.matrix(32,32),y.matrix(32*blocks,32),bounds.ptr);
+    finish();
+    auto out=y.read();
+    for (int b=0;b<blocks;++b)
+        for (int i=0;i<1024;++i) {
+            int r=i/32-16, c=i%32, n=cuts[b/16];
+            bool masked[]={r<c,r>c,r-c<n,r-c>n,c>=n,c<n,r<n,r>=n};
+            T expected=r>=0 && masked[b%8] ? rounded<T>(b&8 ? -INFINITY : 0.f) : src[i];
+            same(out[b*1024+i],expected,"mask/view");
+        }
+    return;
+}
+
+// Four query heads share two KV heads. The last KV tile is padded with NaNs.
+template<class T>
+__global__ void online(view<T> q, view<T> k, view<T> v, view<float> out, float* lse,
+                       bool causal, int offset) {
+    int h=blockIdx.x;
+    rt<T,16,16> x;
+    rt_fl<16,16,col_l> o;
+    rv_fl<16,align_l> high,total;
+    load(x,q,{h,0});
+    zero(o);
+    neg_infty(high);
+    zero(total);
+#pragma unroll 1
+    for (int t=0;t<3;++t) {
+        rt<T,16,16> key,prob;
+        rt<T,16,16,col_l> value,narrow;
+        rt_fl<16,16,col_l> scores;
+        load(key,k,{h/2*3+t,0});
+        load(value,v,{h/2*3+t,0});
+        lower_fill(key,key,37-16*t);
+        lower_fill(value,value,37-16*t);
+        zero(scores);
+        mma_ABt(scores,x,key,scores);
+        mul(scores,scores,0.25f);
+        right_fill(scores,scores,37-16*t,-INFINITY);
+        if (causal) tril(scores,scores,16*t-offset,-INFINITY);
+
+        rv_fl<16,align_l> next,alpha,safe;
+        row_max(next,scores,high);
+#pragma unroll
+        for (int s=0;s<4;++s) {
+            float a=high.slot(0,s), b=next.slot(0,s);
+            alpha.slot(0,s)=a==b ? 1.f : expf(a-b);
+            safe.slot(0,s)=b==-INFINITY ? 0.f : b;
+        }
+        high=next;
+        mul(total,total,alpha);
+        mul_row(o,o,alpha);
+        sub_row(scores,scores,safe);
+        kittens::exp(scores,scores);
+        row_sum(total,scores,total);
+        copy(narrow,scores);
+        swap_layout(prob,narrow);
+        mma_AB(o,prob,value,o);
+    }
+#pragma unroll
+    for (int s=0;s<4;++s) {
+        float& z=total.slot(0,s);
+        if (laneid()%16==0)
+            lse[h*16+laneid()/16*4+s]=z==0 ? -INFINITY : high.slot(0,s)+logf(z);
+        if (z==0) z=1;
+    }
+    div_row(o,o,total);
+    store(out,o,{h,0});
+    return;
+}
+
+template<class T> void check_online() {
+    vector<T> q(64*16),k(96*16),v(96*16);
+    for (int i=0;i<64*16;++i) q[i]=rounded<T>(float(i*13%31-15)/8);
+    for (int i=0;i<96*16;++i) {
+        k[i]=rounded<T>(i/16%48<37 ? float(i*11%37-18)/8 : NAN);
+        v[i]=rounded<T>(i/16%48<37 ? float(i*5%23-11)/16 : NAN);
+    }
+    buffer<T> a(q),b(k),c(v);
+    buffer<float> y(64*16),stats(64);
+    for (int offset : {-3,0,21,37}) {
+        bool causal=offset!=37;
+        online<<<4,64>>>(a.matrix(64,16),b.matrix(96,16),c.matrix(96,16),
+                         y.matrix(64,16),stats.ptr,causal,offset);
+        finish();
+        auto out=y.read(),lse=stats.read();
+        for (int i=0;i<64;++i) {
+            int n=causal ? std::clamp(i%16+offset+1,0,37) : 37, base=i/32*48;
+            double scores[37]={}, m=-INFINITY, z=0;
+            for (int j=0;j<n;++j) {
+                for (int d=0;d<16;++d)
+                    scores[j]+=expand(q[i*16+d])*expand(k[(base+j)*16+d])*0.25;
+                m=std::max(m,scores[j]);
+            }
+            for (int j=0;j<n;++j) z+=(scores[j]=std::exp(scores[j]-m));
+            if (!(n ? std::abs(lse[i]-m-std::log(z))<2e-6 : lse[i]==-INFINITY))
+                throw std::runtime_error("online LSE");
+            for (int d=0;d<16;++d) {
+                double ref=0;
+                for (int j=0;j<n;++j) ref+=scores[j]*expand(v[(base+j)*16+d])/z;
+                double tol=std::is_same_v<T,bf16> ? 0.004 : 0.0005;
+                if (!(std::abs(out[i*16+d]-ref)<=(n ? tol : 0)))
+                    throw std::runtime_error("online GQA");
+            }
+        }
+    }
+    return;
+}
+
 } // namespace wave_ops
 
 int main() try {
+    wave_ops::check_masks<bf16,row_l>();
+    wave_ops::check_masks<bf16,col_l>();
+    wave_ops::check_masks<half,row_l>();
+    wave_ops::check_masks<half,col_l>();
+    wave_ops::check_masks<float,row_l>();
+    wave_ops::check_masks<float,col_l>();
+    wave_ops::check_online<bf16>();
+    wave_ops::check_online<half>();
+    std::cout<<"PASS masks=8 layouts=2 types=3 boundaries=69 online_gqa=8\n";
     wave_ops::check_axis<0>();
     wave_ops::check_axis<1>();
     wave_ops::check_axis<2>();

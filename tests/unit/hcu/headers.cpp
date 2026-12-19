@@ -5,6 +5,7 @@
 #include "kernels/hcu/rotary/kernel.cuh"
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"
+#include "kernels/hcu/attn/kernel.cuh"
 #ifdef FP16_FIRST
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
@@ -12,6 +13,12 @@
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #endif
+
+void smoke_attention(hk_ops::tensor<kittens::bf16> q, hk_ops::tensor<kittens::bf16> out,
+                     hk_ops::tensor<float> lse, hipStream_t stream) {
+    hk_ops::attention::launch(q,q,q,out,true,0,std::nullopt,lse,stream);
+    return;
+}
 
 void smoke_gemm(hk_gemm::matrix a, hk_gemm::matrix b, hk_gemm::matrix c,
                 hk_gemm::hf_matrix x, hk_gemm::hf_matrix y, hk_gemm::hf_matrix z,
@@ -198,6 +205,32 @@ __global__ void smoke(view a, view bt, view out) {
     zero(acc);
     mma_ABt(acc,x,y,acc);
     store(out,acc,{0,0,0,0});
+#endif
+    return;
+}
+
+__device__ void smoke_mask(rt_fl<32,48,col_l>& a, const rt_fl<32,48,col_l>& b) {
+    make_causal(a,b);
+    make_causal_t(a,b,-INFINITY);
+    tril(subtile_inplace<16>(a,1),subtile_inplace<16>(b,0),-1);
+    triu(a,b,1);
+    right_fill(a,b,48);
+    left_fill(a,b,0);
+    upper_fill(a,b,16);
+    lower_fill(a,b,32,-INFINITY);
+#if defined(BAD_MASK_LAYOUT)
+    rt_fl<32,48> dst;
+    tril(dst,b,0);
+#elif defined(BAD_MASK_TYPE)
+    rt_hf<32,48,col_l> dst;
+    tril(dst,b,0);
+#elif defined(BAD_MASK_LENGTH)
+    tril(a,subtile_inplace<16>(b,0),0);
+#elif defined(BAD_MASK_CONST)
+    tril(subtile_inplace<16>(b,0),subtile_inplace<16>(b,1),0);
+#elif defined(BAD_MASK_NATIVE)
+    rt_fl<32,48,detail::mmac_native_l> acc;
+    tril(acc,acc,0);
 #endif
     return;
 }
