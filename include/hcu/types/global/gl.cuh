@@ -9,7 +9,7 @@ template<class Value, int B, int D, int R, int C>
 struct gl {
     using T = Value;
     using dtype = Value;
-    static_assert(std::is_same_v<T, bf16> || std::is_same_v<T, half> || std::is_same_v<T, float>);
+    static_assert(fp8_value<T> || std::is_same_v<T, bf16> || std::is_same_v<T, half> || std::is_same_v<T, float>);
     static_assert(B == -1 && D == -1 && R == -1 && C == -1, "Use dynamic gl dimensions");
     T* raw_ptr;
     int b, d, r, c;

@@ -34,11 +34,21 @@ tags=(BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
       BAD_SUB_COL_LAYOUT BAD_SUB_COL_LENGTH BAD_SUB_COL_DTYPE
       BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
 if [[ $arch == gfx936 ]]; then tags+=(BAD_MASK_NATIVE BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
+if [[ $arch == gfx938 ]]; then
+    tags+=(BAD_FP8_ROW BAD_FP8_COL BAD_FP8_SWAP BAD_FP8_SLICE BAD_FP8_K BAD_FP8_BF BAD_FP8_HF)
+else
+    tags+=(BAD_FP8_TARGET BAD_FP8_HEADER)
+fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
         echo "unexpected success $tag"; exit 1
     fi
     case "$tag" in
+        BAD_FP8_HEADER) expected="OCP FP8 requires KITTENS_GFX938" ;;
+        BAD_FP8_TARGET) expected="no type named 'fp8e4m3'" ;;
+        BAD_FP8_ROW|BAD_FP8_COL|BAD_FP8_SWAP) expected="Invalid FP8 tile dimensions" ;;
+        BAD_FP8_SLICE) expected="Invalid register row slice" ;;
+        BAD_FP8_K|BAD_FP8_BF|BAD_FP8_HF) expected="no matching function for call to 'mma_ABt'" ;;
         BAD_MASK_*) expected="no matching function for call to 'tril'" ;;
         BAD_AB_*) expected="no matching function for call to 'mma_AB'" ;;
         BAD_ABt_*) expected="no matching function for call to 'mma_ABt'" ;;

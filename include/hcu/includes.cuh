@@ -15,3 +15,6 @@
 #include "ops/warp/register/vec/conversions.cuh"
 #include "ops/warp/register/vec/reductions.cuh"
 #include "ops/warp/register/tile/reductions.cuh"
+#ifdef KITTENS_GFX938
+#include "ops/warp/register/tile/fp8.cuh"
+#endif

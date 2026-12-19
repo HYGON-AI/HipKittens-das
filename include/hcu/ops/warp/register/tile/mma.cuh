@@ -87,6 +87,19 @@ __device__ inline void mma_ABt_base(rt_base<float,detail::acc_layout>& d, const 
     return;
 }
 
+#ifdef KITTENS_GFX938
+template<fp8_value A, fp8_value B, class LA, class LB>
+__device__ inline void mma_ABt_base(rt_base<float,col_l>& d, const rt_base<A,LA>& a,
+                                    const rt_base<B,LB>& b, const rt_base<float,col_l>& c) {
+    auto v = arch::mmac_fp8<A,B>(std::bit_cast<arch::i32x2>(a.data),
+                                std::bit_cast<arch::i32x2>(b.data),
+                                std::bit_cast<arch::f32x4>(c.data));
+    d.data[0] = {v[0],v[1]};
+    d.data[1] = {v[2],v[3]};
+    return;
+}
+#endif
+
 namespace detail {
 // A column-layout fragment and the row-layout fragment of its transpose
 // have identical lane slots. Only the outer grid indices change.
@@ -104,8 +117,9 @@ inline constexpr int inner_dim = row_operand<A> ? A::cols : A::rows;
 
 template<class A, class B, int M, int N, class LA, class LB>
 concept mma_inputs = std::is_same_v<typename A::layout,LA> && std::is_same_v<typename B::layout,LB> &&
-    std::is_same_v<typename A::T,typename B::T> &&
-    (std::is_same_v<typename A::T,bf16> || std::is_same_v<typename A::T,half>) &&
+    ((std::is_same_v<typename A::T,typename B::T> &&
+      (std::is_same_v<typename A::T,bf16> || std::is_same_v<typename A::T,half>)) ||
+     (fp8_value<typename A::T> && fp8_value<typename B::T> && inner_dim<A>%32==0)) &&
     (row_operand<A> ? A::rows : A::cols)==M && (row_operand<B> ? B::rows : B::cols)==N &&
     inner_dim<A> == inner_dim<B>;
 
@@ -119,7 +133,7 @@ __device__ inline void accumulate_tiles(rt_fl<M,N,acc_layout>& d, const A& a, co
             auto& acc = d.tiles[i][j];
             mma_ABt_base(acc,operand(a,i,0),operand(b,j,0),c.tiles[i][j]);
 #pragma unroll
-            for (int k=1; k<inner_dim<A>/16; ++k)
+            for (int k=1; k<inner_dim<A>/(fp8_value<typename A::T> ? 32 : 16); ++k)
                 mma_ABt_base(acc,operand(a,i,k),operand(b,j,k),acc);
         }
     }

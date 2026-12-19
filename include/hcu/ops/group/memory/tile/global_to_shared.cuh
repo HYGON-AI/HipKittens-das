@@ -14,9 +14,9 @@ template<int Waves> struct group {
     using source = matrix<bf16>;
     template<class T>
     __host__ __device__ static bool aligned(const matrix<T>& src, int col) {
-        static_assert(std::is_same_v<T,bf16> || std::is_same_v<T,half>);
+        static_assert(fp8_value<T> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
         return (reinterpret_cast<uintptr_t>(src.raw_ptr) & 15) == 0 &&
-               src.cols() % 8 == 0 && col % 8 == 0;
+               src.cols() % (16/sizeof(T)) == 0 && col % (16/sizeof(T)) == 0;
     }
 
     // Vector requires aligned(src,p.c). The two phases can be separated
@@ -26,7 +26,7 @@ template<int Waves> struct group {
     struct transfer {
         static_assert(R*C % GROUP_THREADS == 0);
         static constexpr int width = R*C/GROUP_THREADS;
-        static_assert(!Vector || (R == 64 && C == 32 && width == 8 &&
+        static_assert(!Vector || (R == 64 && C*sizeof(T) == 64 && width*sizeof(T) == 16 &&
                       alignof(st<T,R,C>) >= 16));
         alignas(16) T values[width];
 
@@ -48,15 +48,15 @@ template<int Waves> struct group {
         __device__ void commit(st<T,R,C>& dst, int tid=threadIdx.x) const {
             if constexpr (Vector) {
                 const int addr = dst.index(tid * width);
-                // Bit 2 exchanges the two 8 B halves within a physical block.
+                constexpr int half_width = width/2; // XOR can exchange the two 8 B halves.
                 alignas(16) uint64_t halves[2];
                 __builtin_memcpy(halves, values, 16);
-                if (addr & 4) {
+                if (addr & half_width) {
                     const auto first = halves[0];
                     halves[0] = halves[1];
                     halves[1] = first;
                 }
-                __builtin_memcpy(__builtin_assume_aligned(dst.data+(addr & ~7),16), halves, 16);
+                __builtin_memcpy(__builtin_assume_aligned(dst.data+(addr & ~(width-1)),16), halves, 16);
             } else {
 #pragma unroll
                 for (int i=0; i<width; ++i) {
@@ -74,7 +74,7 @@ template<int Waves> struct group {
         static_assert(std::is_same_v<Coord,coord<>> || std::is_same_v<Coord,coord<st<T,R,C>>>,
                       "Coordinate must be in elements or match the shared tile");
         auto p = idx.unit_coord();
-        if constexpr (R == 64 && C == 32) {
+        if constexpr (R == 64 && C*sizeof(T) == 64) {
             if (aligned(src,p.c)) {
                 transfer<R,C,true,T> batch;
                 batch.prefetch(src,p);

@@ -25,3 +25,9 @@ gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 
 FP16 路径在本工程的 BF16 流水线基础上扩展，以 FP32 寄存器累加，使用最近偶数舍入写回。两种类型由同一 Python 扩展按输入类型分派，并共用有界工作区。
 
 GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
+
+## gfx938 的 OCP 8 位片段
+
+仅在 `KITTENS_GFX938` 下提供 `fp8e4m3`（E4M3FN）与 `fp8e5m2`（E5M2，别名 `bf8`）。原始字节保留负零和非规格数，不能按 FNUZ 解释。数值转换显式调用 `base_types::convertor` 或 `copy`，默认采用最近偶数舍入并饱和到最大有限值（含无穷输入），NaN 仍为 NaN。`arch::encode_fp8<T,false>` 与 `copy_nonsat` 提供非饱和上溢语义。
+
+`row_l` 基块为 16×32，`col_l` 为 32×16。每 lane 持有连续 8 个 K 元素。`transpose` 仅交换外层片段和布局，`swap_layout` 与保持布局的转置要求两轴均为 32 的倍数。64 列共享面板按 8 字节组做 XOR。四种 `mma_*` 允许两种编码任意配对，K 必须为 32 的正倍数，累加器为 FP32 `col_l`。本层只提供 wave64 原语，未提供 8 位 GEMM 算子。

@@ -7,7 +7,7 @@
 #elif defined(KITTENS_GFX936)
 #include "../arch/gfx936/intrinsics.cuh"
 #else
-#include "../arch/gfx938/intrinsics.cuh"
+#include "../arch/gfx938/fp8.cuh"
 #endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -24,6 +24,10 @@ static_assert(sizeof(bf16) == 2 && sizeof(bf16_2) == 4 && std::is_trivially_copy
 inline constexpr int WARP_THREADS = 64;
 __device__ inline int laneid() { return threadIdx.x % WARP_THREADS; }
 __device__ inline int warpid() { return threadIdx.x / WARP_THREADS; }
+
+#ifndef KITTENS_GFX938
+template<class T> concept fp8_value = false;
+#endif
 
 namespace base_types {
 template<class D, class S> struct convertor;
@@ -83,6 +87,20 @@ template<> struct convertor<bf16, half> : via_fp32<bf16,half,float> {};
 template<> struct convertor<half, bf16> : via_fp32<half,bf16,float> {};
 template<> struct convertor<bf16_2, half_2> : via_fp32<bf16_2,half_2,float2> {};
 template<> struct convertor<half_2, bf16_2> : via_fp32<half_2,bf16_2,float2> {};
+
+#ifdef KITTENS_GFX938
+template<fp8_value S> struct convertor<float,S> {
+    __host__ __device__ static float convert(S x) { return arch::decode_fp8(x); }
+};
+template<fp8_value D> struct convertor<D,float> {
+    __host__ __device__ static D convert(float x) { return arch::encode_fp8<D>(x); }
+};
+template<class D, class S>
+requires ((fp8_value<D> && (std::is_same_v<S,half> || std::is_same_v<S,bf16>)) ||
+          (fp8_value<S> && (std::is_same_v<D,half> || std::is_same_v<D,bf16>)) ||
+          (fp8_value<D> && fp8_value<S> && !std::is_same_v<D,S>))
+struct convertor<D,S> : via_fp32<D,S,float> {};
+#endif
 
 template<class S, class P>
 struct pair_traits {

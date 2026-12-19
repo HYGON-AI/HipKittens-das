@@ -1486,7 +1486,236 @@ template<class T> void check_online() {
 
 } // namespace wave_ops
 
+#ifdef KITTENS_GFX938
+namespace fp8_tests {
+template<class T>
+__global__ void codes(const uint32_t* input, int n, uint32_t* decoded, uint8_t* result) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i<256) decoded[i] = std::bit_cast<uint32_t>(arch::decode_fp8(T{uint8_t(i)}));
+    if (i<n) {
+        float x = std::bit_cast<float>(input[i]);
+        result[2*i] = base_types::convertor<T,float>::convert(x).bits;
+        result[2*i+1] = arch::encode_fp8<T,false>(x).bits;
+    }
+    return;
+}
+
+// Positive lattice including the next bin beyond the largest finite code.
+vector<float> lattice(bool e5, bool uz) {
+    const int m = e5 ? 2 : 3, bias = (e5 ? 15 : 7)+uz;
+    vector<float> values;
+    for (int i=0; i<=(uz ? 127 : e5 ? 123 : 126); ++i) {
+        int e = i>>m;
+        values.push_back(std::ldexp(float((e ? 1<<m : 0)+(i%(1<<m))),std::max(e,1)-bias-m));
+    }
+    values.push_back(e5 ? 65536.f : uz ? 256.f : 480.f);
+    return values;
+}
+
+template<class T>
+void check_codes() {
+    constexpr bool e5 = std::is_same_v<T,bf8>;
+    vector<uint32_t> input;
+    for (uint32_t sign : {0u,0x80000000u}) {
+        for (uint32_t b : {0u,1u,0x7f7fffffu,0x7f800000u,0x7f800001u,0x7fc00000u,0x7fffffffu})
+            input.push_back(sign|b);
+        for (bool f : {false,true}) for (bool uz : {false,true}) {
+            auto values = lattice(f,uz);
+            for (size_t i=1; i<values.size(); ++i) {
+                float a=values[i-1], b=values[i];
+                for (float x : {a,(a+b)/2,b}) {
+                    int bits = std::bit_cast<int>(x);
+                    for (int j=std::max(0,bits-1); j<=bits+1; ++j) input.push_back(sign|j);
+                }
+            }
+        }
+    }
+    std::sort(input.begin(),input.end());
+    input.erase(std::unique(input.begin(),input.end()),input.end());
+    if (input.size()!=2312) throw std::runtime_error("FP8 grid");
+    buffer<uint32_t> in(input), dec(256);
+    buffer<uint8_t> enc(2*input.size());
+    codes<T><<<(input.size()+63)/64,64>>>(in.ptr,input.size(),dec.ptr,enc.ptr);
+    finish();
+    auto got=dec.read();
+    auto bytes=enc.read();
+    auto grid=lattice(e5,false);
+    int last=int(grid.size())-2;
+    for (int i=0; i<256; ++i) {
+        int m=i&127;
+        uint32_t expected = m<=last ? std::bit_cast<uint32_t>(grid[m]) :
+            !e5 ? 0x7ff00000u : m==124 ? 0x7f800000u : 0x7fc00000u|((m&1)<<21);
+        expected |= uint32_t(i>>7)<<31;
+        if (got[i]!=expected || std::bit_cast<uint32_t>(arch::decode_fp8(T{uint8_t(i)}))!=expected)
+            throw std::runtime_error("FP8 decode "+std::to_string(i));
+    }
+    for (size_t i=0; i<input.size(); ++i) {
+        float x=std::bit_cast<float>(input[i]);
+        float a=std::abs(x);
+        int j=0;
+        while (j<=last && (a>(grid[j]+grid[j+1])/2 || (j%2 && a==(grid[j]+grid[j+1])/2))) ++j;
+        for (int mode=0; mode<2; ++mode) {
+            int v = std::isnan(x) ? (e5 ? 126|((input[i]>>21)&1) : 127) : mode ? j : std::min(j,last);
+            int expected = v|((input[i]>>24)&128);
+            T host=mode ? arch::encode_fp8<T,false>(x) : arch::encode_fp8<T>(x);
+            if (bytes[2*i+mode]!=expected || host.bits!=expected)
+                throw std::runtime_error("FP8 encode "+std::to_string(input[i]));
+        }
+    }
+    return;
+}
+
+template<class T, class L>
+__global__ void io(view<T> input, view<T> output) {
+    __shared__ st<T,64,64> panel;
+    __shared__ st<T,32,64> scratch[4];
+    int w=warpid();
+    group<4>::load(panel,input,{0,0,0,0});
+    __syncthreads();
+    rt<T,32,64,L> a;
+    load(a,subtile_inplace<32,64>(panel,{w%2,0}));
+    store(scratch[w],a);
+    __syncthreads();
+    rt<T,32,32,L> x;
+    load(x,st_subtile<st<T,32,64>,32,32>{scratch[w],0,1});
+    store(output,x,{0,0,w,0});
+    load(x,input,{0,0,w/2,w%2});
+    rt<T,32,32,detail::opposite<L>> y;
+    swap_layout(y,x);
+    store(output,y,{0,0,4+w,0});
+    transpose_inplace(x);
+    store(output,swap_layout_inplace(x),{0,0,8+w,0});
+    return;
+}
+
+template<class T, class U, class L>
+__global__ void cast(view<T> input, view<float> output, view<T> roundtrip) {
+    rt<T,32,32,L> x;
+    rt<U,32,32,L> mid;
+    rt_fl<32,32,L> expanded;
+    load(x,input,{0,0,0,0});
+    copy(mid,x);
+    copy(x,mid);
+    store(roundtrip,x,{0,0,0,0});
+    copy(expanded,x);
+    store(output,expanded,{0,0,0,0});
+    copy_nonsat(x,expanded);
+    store(roundtrip,x,{0,0,1,0});
+    return;
+}
+
+template<class T, class U, class L>
+void check_cast() {
+    vector<T> src(1024);
+    for (int i=0; i<1024; ++i) src[i]=arch::encode_fp8<T>(float((i*23+i/17)%89-44)/8);
+    buffer<T> in(src), out(2048);
+    buffer<float> f(1024);
+    cast<T,U,L><<<1,64>>>(in.matrix(32,32),f.matrix(32,32),out.matrix(64,32));
+    finish();
+    auto bytes=out.read();
+    auto values=f.read();
+    for (int i=0; i<1024; ++i) {
+        U mid=base_types::convertor<U,T>::convert(src[i]);
+        T v=base_types::convertor<T,U>::convert(mid);
+        if (bytes[i].bits!=v.bits || bytes[i+1024].bits!=v.bits || values[i]!=arch::decode_fp8(v))
+            throw std::runtime_error("FP8 copy "+std::to_string(i));
+    }
+    return;
+}
+
+template<class T, class L>
+void check_io() {
+    for (int start : {0,17}) {
+        vector<T> src(4096+start);
+        for (int i=0; i<4096; ++i) src[start+i].bits=uint8_t(i*37+i/64);
+        buffer<T> in(src), out(12*1024);
+        io<T,L><<<1,256>>>(in.matrix(64,64,start),out.matrix(384,32));
+        finish();
+        auto bytes=out.read();
+        for (int w=0; w<4; ++w) for (int i=0; i<32; ++i) for (int j=0; j<32; ++j) {
+            int p=1024*w+32*i+j, base=start+2048*(w/2)+32*(w%2);
+            if (bytes[p].bits!=src[start+2048*(w%2)+64*i+j+1].bits ||
+                bytes[p+4096].bits!=src[base+64*i+j].bits || bytes[p+8192].bits!=src[base+64*j+i].bits)
+                throw std::runtime_error("FP8 IO/layout "+std::to_string(p));
+        }
+    }
+    check_cast<T,float,L>();
+    check_cast<T,bf16,L>();
+    check_cast<T,half,L>();
+    check_cast<T,std::conditional_t<std::is_same_v<T,bf8>,fp8e4m3,bf8>,L>();
+    return;
+}
+
+template<class A, class B>
+__global__ void products(view<A> a, view<B> b, view<float> c, view<float> d) {
+    rt<A,32,64> x;
+    rt<B,32,64> y;
+    rt<A,64,32,col_l> xt;
+    rt<B,64,32,col_l> yt;
+    rt_fl<16,32,col_l> init, out;
+    load(x,a,{0,0,0,0});
+    load(y,b,{0,0,0,0});
+    load(init,c,{0,0,0,0});
+    transpose(xt,x);
+    transpose(yt,y);
+    auto row=subtile_inplace<16>(x,1);
+    rt<A,64,16,col_l> at;
+    for (int i=0; i<2; ++i) at.tiles[i][0]=xt.tiles[i][1];
+    mma_AB(out,row,yt,init);
+    store(d,out,{0,0,0,0});
+    mma_ABt(out,row,y,init);
+    store(d,out,{0,0,1,0});
+    mma_AtB(out,at,yt,init);
+    store(d,out,{0,0,2,0});
+    mma_AtBt(init,at,y,init);
+    store(d,init,{0,0,3,0});
+    return;
+}
+
+template<class A, class B>
+void check_products() {
+    vector<A> a(2048);
+    vector<B> b(2048);
+    vector<float> c(512);
+    for (int i=0; i<2048; ++i) {
+        a[i]=arch::encode_fp8<A>(float((i*17+i/64)%23-11)/4);
+        b[i]=arch::encode_fp8<B>(float((i*7+i/64)%13-6)/8);
+    }
+    for (int i=0; i<512; ++i) c[i]=(i+1)/16.f;
+    buffer<A> x(a);
+    buffer<B> y(b);
+    buffer<float> z(c), d(2048);
+    products<A,B><<<1,64>>>(x.matrix(32,64),y.matrix(32,64),z.matrix(16,32),d.matrix(64,32));
+    finish();
+    auto got=d.read();
+    for (int i=0; i<512; ++i) {
+        float v=c[i];
+        for (int k=0; k<64; ++k)
+            v+=arch::decode_fp8(a[64*(16+i/32)+k])*arch::decode_fp8(b[64*(i%32)+k]);
+        for (int j=0; j<4; ++j)
+            if (got[512*j+i]!=v) throw std::runtime_error("FP8 MMAC "+std::to_string(i));
+    }
+    return;
+}
+
+template<class T>
+void check() {
+    check_codes<T>();
+    check_io<T,row_l>();
+    check_io<T,col_l>();
+    check_products<T,fp8e4m3>();
+    check_products<T,bf8>();
+    return;
+}
+} // namespace fp8_tests
+#endif
+
 int main() try {
+#ifdef KITTENS_GFX938
+    fp8_tests::check<fp8e4m3>();
+    fp8_tests::check<bf8>();
+    std::cout<<"PASS FP8 formats=2 codes=256 boundaries=2312 modes=2 IO=8 copy=16 MMA=16\n";
+#endif
     wave_ops::check_masks<bf16,row_l>();
     wave_ops::check_masks<bf16,col_l>();
     wave_ops::check_masks<half,row_l>();
