@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 Hygon Information Technology Co., Ltd. -->
+
 # 上游来源与适配范围
 
 本工程选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens/tree/aa66af163255c742201f6c2b1dfc81b6cb9b09eb) 提交 `aa66af163255c742201f6c2b1dfc81b6cb9b09eb` 的接口和算子示例，沿用 [MIT 许可](../LICENSE)。下表上游路径相对该提交，`origin/cdna3@5cba0d2f` 仅作为示例和单测结构参考。构建及运行均不需要上游工作树。
@@ -24,10 +27,12 @@ gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 
 
 FP16 路径在本工程的 BF16 流水线基础上扩展，以 FP32 寄存器累加，使用最近偶数舍入写回。两种类型由同一 Python 扩展按输入类型分派，并共用有界工作区。
 
-GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。不含其他数据类型的 GEMM、分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
+GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。gfx938 另提供 OCP 缩放 GEMM。不含分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
 
 ## gfx938 的 OCP 8 位片段
 
 仅在 `KITTENS_GFX938` 下提供 `fp8e4m3`（E4M3FN）与 `fp8e5m2`（E5M2，别名 `bf8`）。原始字节保留负零和非规格数，不能按 FNUZ 解释。数值转换显式调用 `base_types::convertor` 或 `copy`，默认采用最近偶数舍入并饱和到最大有限值（含无穷输入），NaN 仍为 NaN。`arch::encode_fp8<T,false>` 与 `copy_nonsat` 提供非饱和上溢语义。
 
-`row_l` 基块为 16×32，`col_l` 为 32×16。每 lane 持有连续 8 个 K 元素。`transpose` 仅交换外层片段和布局，`swap_layout` 与保持布局的转置要求两轴均为 32 的倍数。64 列共享面板按 8 字节组做 XOR。四种 `mma_*` 允许两种编码任意配对，K 必须为 32 的正倍数，累加器为 FP32 `col_l`。本层只提供 wave64 原语，未提供 8 位 GEMM 算子。
+`row_l` 基块为 16×32，`col_l` 为 32×16。每 lane 持有连续 8 个 K 元素。`transpose` 仅交换外层片段和布局，`swap_layout` 与保持布局的转置要求两轴均为 32 的倍数。64 列共享面板按 8 字节组做 XOR。四种 `mma_*` 允许两种编码任意配对，K 必须为 32 的正倍数，累加器为 FP32 `col_l`。
+
+[缩放 GEMM](../kernels/hcu/gemm/fp8fp32/kernel.cuh) 使用上述 OCP 片段，按标量对或行列向量对施加 FP32 比例。`hk_fp8::launch` 与 [`tk_fp8.dispatch_scaled_mm`](../kernels/hcu/gemm/fp8fp32/binding.cpp) 支持 BF16、FP16 或 FP32 输出。独立扩展与 `gemm_fp8` 仅为 gfx938 构建，拒绝 FNUZ。与 16 位 GEMM 共用[事件租用逻辑](../kernels/hcu/gemm/shared/workspace.cuh)，FP8 自有每卡 16 MiB 缓存上限，捕获时禁用分片。接口示例、派发和约束见 [README](../README.md)，测试见[独立程序](../kernels/hcu/gemm/fp8fp32/standalone.cpp)与[双卡测试](../kernels/hcu/gemm/fp8fp32/test.py)。

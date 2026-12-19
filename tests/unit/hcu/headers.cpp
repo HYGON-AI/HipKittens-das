@@ -14,6 +14,19 @@
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #endif
 
+#if defined(KITTENS_GFX938) || defined(BAD_FP8_GEMM)
+#include "kernels/hcu/gemm/fp8fp32/kernel.cuh"
+#endif
+#ifdef KITTENS_GFX938
+using E4 = hk_fp8::matrix<kittens::fp8e4m3>;
+using E5 = hk_fp8::matrix<kittens::bf8>;
+using Scale = hk_fp8::matrix<float>;
+static_assert(requires(E4 x, E5 y, hk_gemm::matrix out, Scale s, hipStream_t st) {
+    hk_fp8::launch(x,y,out,s,s);
+    hk_fp8::launch(y,x,s,s,s,st);
+});
+#endif
+
 void smoke_attention(hk_ops::tensor<kittens::bf16> q, hk_ops::tensor<kittens::bf16> out,
                      hk_ops::tensor<float> lse, hipStream_t stream) {
     hk_ops::attention::launch(q,q,q,out,true,0,std::nullopt,lse,stream);

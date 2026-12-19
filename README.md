@@ -1,6 +1,9 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 Hygon Information Technology Co., Ltd. -->
+
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。另提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -23,7 +26,7 @@ python3 kernels/hcu/gemm/bf16fp32/test_tails.py
 python3 kernels/hcu/gemm/fp16fp32/test_tails.py
 ```
 
-- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。同时测试独立程序 `ops` 与扩展 `tk_ops.so` 的五个前向算子。只有一张可见卡时跳过跨卡用例。
+- `make -j4 check` 构建扩展与独立程序，执行[独立头和负向编译检查](tests/unit/hcu/headers.sh)、[单 wave 单测](tests/unit/hcu/wave.cpp)、[独立 GEMM](kernels/hcu/gemm/bf16fp32/standalone.cpp) 及 [Python 接口测试](kernels/hcu/gemm/bf16fp32/test.py)。两种类型均覆盖独立 GEMM 和 Python 接口，并检查两个入口头的两种包含顺序。同时测试独立程序 `ops` 与扩展 `tk_ops.so` 的五个前向算子。`gfx938` 还会运行 `gemm_fp8` 和 [FP8 Python 测试](kernels/hcu/gemm/fp8fp32/test.py)。只有一张可见卡时跳过跨卡用例。
 - [尾块测试](kernels/hcu/gemm/bf16fp32/test_tails.py) 单独运行，验证小整数、随机 BF16 和 FP16、不同存储偏移、非默认 stream、NaN 守卫与重复写回。
 - `make upstream` 和 `make upstream-fp16` 分别运行上游 7 组数值回归。原始 `allclose(rtol=1e-2)` 对近零值敏感，另列 `atol=0.01` 诊断。原始判据失败时命令返回非零。
 - `bash tests/validate.sh` 强制重编并记录环境、反汇编、依赖及项目必测结果，再运行上游回归。日志写入 `build/$HCU_ARCH/`，重新运行前请备份需要保留的旧日志。
@@ -55,6 +58,38 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 ```
 
 三个参数均为同卡、连续的二维张量，必须同为 `torch.bfloat16` 或同为 `torch.float16`，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
+
+## gfx938 缩放 FP8 GEMM
+
+[纯 HIP 入口](kernels/hcu/gemm/fp8fp32/kernel.cuh)与独立扩展 `tk_fp8.so` 接受已量化的 OCP `E4M3FN` 和 `E5M2`，两侧可混用。C++ 对应 `kittens::fp8e4m3` 和 `kittens::bf8`。拒绝 FNUZ 和裸整型。`A[M,K]` 与 `Bt[N,K]` 的点积以 FP32 累加，依次乘 `scale_a`、`scale_b`，最后按最近偶数舍入到 BF16 或 FP16，也可直接输出 FP32。
+
+所有参数均须同卡、连续、自然对齐，输出不得与任何输入重叠。M、N、K 为正 int，64×64 网格不能超过 `INT_MAX` 块。两个 FP32 比例可各含一个元素，或分别按行 `[M,1]` 与按列 `[1,N]` 给出。Python 也接受 `[M]` 与 `[N]`，使用输入设备的当前流。
+
+```python
+import torch
+import tk_fp8
+
+a = torch.randn(128, 4096, device="cuda").to(torch.float8_e4m3fn)
+bt = torch.randn(64, 4096, device="cuda").to(torch.float8_e5m2)
+out = torch.empty(128, 64, dtype=torch.bfloat16, device="cuda")
+sa = torch.full((128, 1), 0.5, device="cuda")
+sb = torch.ones(1, 64, device="cuda")
+tk_fp8.dispatch_scaled_mm(a, bt, out, sa, sb)
+```
+
+```cpp
+#include "kernels/hcu/gemm/fp8fp32/kernel.cuh"
+
+void run(kittens::fp8e4m3* a, kittens::bf8* bt, kittens::bf16* out,
+         float* sa, float* sb, hipStream_t stream) {
+    hk_fp8::launch(hk_fp8::matrix<kittens::fp8e4m3>{a,1,1,128,4096},
+                   hk_fp8::matrix<kittens::bf8>{bt,1,1,64,4096},
+                   hk_fp8::matrix<kittens::bf16>{out,1,1,128,64},
+                   {sa,1,1,128,1}, {sb,1,1,1,64}, stream);
+}
+```
+
+任一维非 64 倍数时用 64² 掩码块。整块按网格和整除条件选 256×128×64、128×128×128 或 64²×128/64。大中块的 16 位输出在 16 B 对齐时合并写回。K 为 128 的倍数时，至多 4 个 64² 块且 K ≥ 4096，或至多 32 块且 K ≥ 8192，启用确定性 Split-K。FP8 独立缓存每卡最多 4×4 MiB，用事件保护跨流复用，争用时临时异步分配。图捕获退回单核 64²×128，浮点求和次序与分片路径可能不同。
 
 ## RoPE、Softmax 和归一化
 

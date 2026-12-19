@@ -33,8 +33,13 @@ make -B -j4 headers unit standalone python 2>&1 | tee "$out/build.log"
 )
 ldd "$out/tk_kernel.so" > "$out/ldd.log"
 ldd "$out/tk_ops.so" >> "$out/ldd.log"
+extra=()
+if [[ $HCU_ARCH == gfx938 ]]; then
+    ldd "$out/tk_fp8.so" >> "$out/ldd.log"
+    extra=("$out/gemm_fp8" "$out/tk_fp8.so")
+fi
 if grep -Ei 'libtorch|libhipblaslt|not found' "$out/ldd.log"; then exit 1; fi
-sha256sum "$out"/{tk_kernel.so,wave,gemm,gemm_fp16,tk_ops.so,ops} | tee "$out/binaries.sha256"
+sha256sum "$out"/{tk_kernel.so,wave,gemm,gemm_fp16,tk_ops.so,ops} "${extra[@]}" | tee "$out/binaries.sha256"
 "$out/wave" 2>&1 | tee "$out/wave.log"
 "$out/gemm" 2>&1 | tee "$out/gemm.log"
 "$out/gemm_fp16" 2>&1 | tee "$out/gemm_fp16.log"
@@ -42,6 +47,10 @@ sha256sum "$out"/{tk_kernel.so,wave,gemm,gemm_fp16,tk_ops.so,ops} | tee "$out/bi
 "$PYTHON" -u kernels/hcu/gemm/fp16fp32/test.py 2>&1 | tee "$out/python_fp16.log"
 "$out/ops" 2>&1 | tee "$out/ops.log"
 "$PYTHON" -u kernels/hcu/ops/test.py 2>&1 | tee "$out/test_ops.log"
+if [[ $HCU_ARCH == gfx938 ]]; then
+    "$out/gemm_fp8" 2>&1 | tee "$out/gemm_fp8.log"
+    "$PYTHON" -u kernels/hcu/gemm/fp8fp32/test.py 2>&1 | tee "$out/python_fp8.log"
+fi
 for dtype in bf16fp32 fp16fp32; do
     "$PYTHON" -u "kernels/hcu/gemm/$dtype/test_tails.py" 2>&1 | tee "$out/tails_$dtype.log"
 done

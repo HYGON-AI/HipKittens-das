@@ -6,12 +6,24 @@ include make/hcu.mk
 FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
 OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh attn/kernel.cuh)
-GEMM_HEADERS := $(wildcard kernels/hcu/gemm/*/*.cuh)
+GEMM_HEADERS := $(wildcard kernels/hcu/gemm/shared/*.cuh $(KERNEL)/*.cuh $(FP16)/*.cuh)
+ifeq ($(HCU_ARCH),gfx938)
+FP8 := kernels/hcu/gemm/fp8fp32
+FP8_HEADERS := $(wildcard $(FP8)/*.cuh)
+FP8_FLAGS := -mllvm -enable-num-vgprs-512
+standalone: $(OUT)/gemm_fp8
+python: $(OUT)/tk_fp8.so
+$(OUT)/gemm_fp8: $(FP8)/standalone.cpp tests/common/test.hpp $(FP8_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+	$(HIPCXX) $(FLAGS) $(FP8_FLAGS) -MMD -MF $@.d $< -o $@
+$(OUT)/tk_fp8.so: $(FP8)/binding.cpp $(FP8_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS) $(GEMM_HEADERS)
+	$(HIPCXX) $(FLAGS) $(FP8_FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
+-include $(OUT)/gemm_fp8.d $(OUT)/tk_fp8.so.d
+endif
 .PHONY: all headers unit standalone python check upstream upstream-fp16
 all: headers unit standalone
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
@@ -36,6 +48,10 @@ check: all python
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(FP16)/test.py
 	$(OUT)/ops
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(OPS)/test.py
+ifeq ($(HCU_ARCH),gfx938)
+	$(OUT)/gemm_fp8
+	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(FP8)/test.py
+endif
 upstream: python
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(KERNEL)/test.py --upstream
 upstream-fp16: python
