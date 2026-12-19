@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #pragma once
-#include "../../../../types/register/rt.cuh"
+#include "../../memory/tile/global_to_register.cuh"
+#include "../vec/maps.cuh"
 #include <new>
 
 namespace kittens {
@@ -177,5 +178,91 @@ __device__ inline auto& transpose_inplace(rt<T,R,C,L>& tile) {
         }
     }
     return tile;
+}
+
+namespace detail {
+template<class D, class S>
+concept mask_tiles = tile<D> && tile<S> && compatible<reg<D>,S> &&
+    requires(D& dst) {
+        requires std::is_same_v<decltype(dst.tiles[0][0].slot(0)),typename S::T&>;
+    };
+
+// Coordinates are local to the view. Always copy unmasked slots, including
+// when an out-of-range boundary leaves the entire source visible.
+template<class D, class S, class F, class Predicate>
+__device__ inline void fill_where(D& dst, const S& src, F value, Predicate fill) {
+    using T = typename S::T;
+    T v;
+    if constexpr (std::is_same_v<T,F>) v = value;
+    else v = base_types::convertor<T,float>::convert(float(value));
+#pragma unroll
+    for (int i=0; i<S::height; ++i)
+#pragma unroll
+        for (int j=0; j<S::width; ++j)
+#pragma unroll
+            for (int s=0; s<4; ++s) {
+                auto xy = lane_offset<typename S::layout>(s);
+                dst.tiles[i][j].slot(s) = fill(16*i+xy.x,16*j+xy.y) ? v : src.tiles[i][j].slot(s);
+            }
+    return;
+}
+} // namespace detail
+
+// Keep the diagonal starting at (row_idx, 0). Compare differences so that
+// even INT_MIN and INT_MAX are valid offsets, without negating row_idx.
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void tril(D&& dst, const S& src, int row_idx, F value=0.f) {
+    detail::fill_where(dst,src,value,[=](int r, int c) { return r-c < row_idx; });
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void triu(D&& dst, const S& src, int row_idx, F value=0.f) {
+    detail::fill_where(dst,src,value,[=](int r, int c) { return r-c > row_idx; });
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void make_causal(D&& dst, const S& src, F value=0.f) {
+    tril(dst,src,0,value);
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void make_causal_t(D&& dst, const S& src, F value=0.f) {
+    triu(dst,src,0,value);
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void right_fill(D&& dst, const S& src, int col_idx, F value=0.f) {
+    detail::fill_where(dst,src,value,[=](int, int c) { return c >= col_idx; });
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void left_fill(D&& dst, const S& src, int col_idx, F value=0.f) {
+    detail::fill_where(dst,src,value,[=](int, int c) { return c < col_idx; });
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void upper_fill(D&& dst, const S& src, int row_idx, F value=0.f) {
+    detail::fill_where(dst,src,value,[=](int r, int) { return r < row_idx; });
+    return;
+}
+
+template<class D, class S, class F=float>
+requires detail::mask_tiles<D,S>
+__device__ inline void lower_fill(D&& dst, const S& src, int row_idx, F value=0.f) {
+    detail::fill_where(dst,src,value,[=](int r, int) { return r >= row_idx; });
+    return;
 }
 } // namespace kittens

@@ -23,7 +23,8 @@ for dtype in bf16fp32 fp16fp32; do
 done
 "$HIPCXX" "$@" -DFP16_FIRST -c tests/unit/hcu/headers.cpp -o "$out/reverse.o"
 echo "PASS both GEMM include orders"
-tags=(BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
+tags=(BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
+      BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
       BAD_FLOAT_MMA BAD_TRANSPOSE BAD_SLICE
       BAD_AB_LAYOUT BAD_AB_K BAD_ABt_LAYOUT BAD_ABt_K BAD_AtB_LAYOUT BAD_AtB_K BAD_AtBt_LAYOUT BAD_AtBt_K
       BAD_RV BAD_SV BAD_AXIS BAD_STORE_AXIS
@@ -32,12 +33,13 @@ tags=(BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
       BAD_SUB_ROW_LAYOUT BAD_SUB_ROW_LENGTH BAD_SUB_ROW_DTYPE
       BAD_SUB_COL_LAYOUT BAD_SUB_COL_LENGTH BAD_SUB_COL_DTYPE
       BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
-if [[ $arch == gfx936 ]]; then tags+=(BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
+if [[ $arch == gfx936 ]]; then tags+=(BAD_MASK_NATIVE BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
         echo "unexpected success $tag"; exit 1
     fi
     case "$tag" in
+        BAD_MASK_*) expected="no matching function for call to 'tril'" ;;
         BAD_AB_*) expected="no matching function for call to 'mma_AB'" ;;
         BAD_ABt_*) expected="no matching function for call to 'mma_ABt'" ;;
         BAD_AtB_*) expected="no matching function for call to 'mma_AtB'" ;;

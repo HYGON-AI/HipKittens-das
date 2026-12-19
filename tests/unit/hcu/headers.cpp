@@ -201,3 +201,29 @@ __global__ void smoke(view a, view bt, view out) {
 #endif
     return;
 }
+
+__device__ void smoke_mask(rt_fl<32,48,col_l>& a, const rt_fl<32,48,col_l>& b) {
+    make_causal(a,b);
+    make_causal_t(a,b,-INFINITY);
+    tril(subtile_inplace<16>(a,1),subtile_inplace<16>(b,0),-1);
+    triu(a,b,1);
+    right_fill(a,b,48);
+    left_fill(a,b,0);
+    upper_fill(a,b,16);
+    lower_fill(a,b,32,-INFINITY);
+#if defined(BAD_MASK_LAYOUT)
+    rt_fl<32,48> dst;
+    tril(dst,b,0);
+#elif defined(BAD_MASK_TYPE)
+    rt_hf<32,48,col_l> dst;
+    tril(dst,b,0);
+#elif defined(BAD_MASK_LENGTH)
+    tril(a,subtile_inplace<16>(b,0),0);
+#elif defined(BAD_MASK_CONST)
+    tril(subtile_inplace<16>(b,0),subtile_inplace<16>(b,1),0);
+#elif defined(BAD_MASK_NATIVE)
+    rt_fl<32,48,detail::mmac_native_l> acc;
+    tril(acc,acc,0);
+#endif
+    return;
+}
