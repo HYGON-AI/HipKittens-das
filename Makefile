@@ -5,7 +5,7 @@
 include make/hcu.mk
 FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
-OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh attn/kernel.cuh)
+OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh attn/long.cuh attn/kernel.cuh)
 GEMM_HEADERS := $(wildcard kernels/hcu/gemm/shared/*.cuh $(KERNEL)/*.cuh $(FP16)/*.cuh)
 ifeq ($(HCU_ARCH),gfx938)
 FP8 := kernels/hcu/gemm/fp8fp32
