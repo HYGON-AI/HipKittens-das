@@ -11,12 +11,14 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/kernel; do
+for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/long attn/kernel; do
     echo "#include \"kernels/hcu/$header.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent $header"
 done
-for dtype in bf16fp32 fp16fp32; do
+types=(bf16fp32 fp16fp32)
+if [[ $arch == gfx938 ]]; then types+=(fp8fp32); fi
+for dtype in "${types[@]}"; do
     echo "#include \"kernels/hcu/gemm/$dtype/kernel.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent $dtype"
@@ -34,11 +36,22 @@ tags=(BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
       BAD_SUB_COL_LAYOUT BAD_SUB_COL_LENGTH BAD_SUB_COL_DTYPE
       BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
 if [[ $arch == gfx936 ]]; then tags+=(BAD_MASK_NATIVE BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
+if [[ $arch == gfx938 ]]; then
+    tags+=(BAD_FP8_ROW BAD_FP8_COL BAD_FP8_SWAP BAD_FP8_SLICE BAD_FP8_K BAD_FP8_BF BAD_FP8_HF)
+else
+    tags+=(BAD_FP8_TARGET BAD_FP8_HEADER BAD_FP8_GEMM)
+fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
         echo "unexpected success $tag"; exit 1
     fi
     case "$tag" in
+        BAD_FP8_GEMM) expected="Scaled FP8 GEMM requires KITTENS_GFX938" ;;
+        BAD_FP8_HEADER) expected="OCP FP8 requires KITTENS_GFX938" ;;
+        BAD_FP8_TARGET) expected="no type named 'fp8e4m3'" ;;
+        BAD_FP8_ROW|BAD_FP8_COL|BAD_FP8_SWAP) expected="Invalid FP8 tile dimensions" ;;
+        BAD_FP8_SLICE) expected="Invalid register row slice" ;;
+        BAD_FP8_K|BAD_FP8_BF|BAD_FP8_HF) expected="no matching function for call to 'mma_ABt'" ;;
         BAD_MASK_*) expected="no matching function for call to 'tril'" ;;
         BAD_AB_*) expected="no matching function for call to 'mma_AB'" ;;
         BAD_ABt_*) expected="no matching function for call to 'mma_ABt'" ;;

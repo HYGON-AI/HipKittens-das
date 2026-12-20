@@ -2,26 +2,12 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #pragma once
-#include "../ops/tensor.cuh"
+#include "long.cuh"
 #include <algorithm>
 #include <optional>
 
 namespace hk_ops::attention {
 namespace detail {
-using namespace kittens;
-using Acc = kittens::detail::acc_layout;
-constexpr int threads = 4 * 64;
-
-template<class T>
-struct Args {
-    const T *q, *k, *v;
-    T* o;
-    float* lse;
-    int nq, nk, h, hk, offset;
-    bool causal, descending;
-    float scale;
-};
-
 template<class To, class From>
 __device__ inline void columns(To& out, const From& in) {
 #ifdef KITTENS_GFX936
@@ -84,7 +70,7 @@ struct Pipeline {
 #ifdef KITTENS_GFX936
             if constexpr (D==256) asm volatile("" : "+v"(t));
 #else
-            if constexpr (D==256 && !Aligned) asm volatile("" : "+v"(t));
+            if constexpr (D==256) asm volatile("" : "+v"(t));
 #endif
             int g=value_index(t)/4;
             int rk=key_index(t)/(D/width), ck=key_index(t)*width%D;
@@ -105,7 +91,7 @@ struct Pipeline {
 #pragma unroll
         for (int i=0; i<packets; ++i) {
             int t=i*threads+threadIdx.x;
-            if constexpr (D==256 && !Aligned) asm volatile("" : "+v"(t));
+            if constexpr (D==256) asm volatile("" : "+v"(t));
             int rk=key_index(t)/(D/width), ck=key_index(t)*width%D;
 #pragma unroll
             for (int j=0; j<width/4; ++j) {
@@ -127,19 +113,6 @@ __device__ inline void read_aligned(rt<T,16,16>& x, const Panel& a, int j, int d
     int idx=Panel::index((laneid()&15)*32+(laneid()>>4)*4+16*d);
     __builtin_memcpy(x.tiles[0][0].data,__builtin_assume_aligned(a.data+idx+j*512,8),8);
     return;
-}
-
-// Finite logits and -Inf masks give probabilities in [0,1]. The integer
-// BF16 path can round both words to nearest even without NaN repair.
-template<class T>
-__device__ inline uint32_t probability_pair(float x, float y) {
-    if constexpr (std::is_same_v<T,half>) return arch::fp16_pair_bits(x,y);
-#ifdef KITTENS_GFX938
-    return arch::bf16_pair_bits(x,y);
-#else
-    uint32_t lo=std::bit_cast<uint32_t>(x), hi=std::bit_cast<uint32_t>(y);
-    return ((lo+0x7fff+((lo>>16)&1))>>16)|((hi+0x7fff+((hi>>16)&1))&0xffff0000);
-#endif
 }
 
 template<class T, int D, int Q, bool Aligned>
@@ -176,6 +149,7 @@ __global__ __launch_bounds__(threads) void forward(Args<T> p) {
     Vec m,l;
     neg_infty(m);
     zero(l);
+    // Bound live K/V fragments in both D=256 fallback paths.
     auto consume=[&](int base, auto interior) {
         // Transposed scores K Q^T. Keep the output in native MMAC slots.
         rt_fl<K,Q,Acc> raw{};
@@ -190,7 +164,7 @@ __global__ __launch_bounds__(threads) void forward(Args<T> p) {
                     auto& f=raw.tiles[j][i];
                     mma_ABt_base(f,key.tiles[0][0],query.tiles[i][d],f);
                 }
-                if constexpr (D==256 && !Aligned) if (d%2) arch::schedule_boundary();
+                if constexpr (D==256) if (d%2) arch::schedule_boundary();
             }
         rt_fl<K,Q,col_l> score;
         columns(score,raw);
@@ -259,7 +233,7 @@ __global__ __launch_bounds__(threads) void forward(Args<T> p) {
                     mma_ABt_base(f,x.tiles[0][0],pn.tiles[j][i],f);
                 }
             }
-            if constexpr (D==256 && !Aligned) if (d%2) arch::schedule_boundary();
+            if constexpr (D==256) if (d%2) arch::schedule_boundary();
         }
         return;
     };
@@ -298,7 +272,7 @@ __global__ __launch_bounds__(threads) void forward(Args<T> p) {
         int r=first+Vec::index(i,0);
         float z=l.slot(i);
         if (p.lse && Vec::writer() && r<p.nq)
-            p.lse[(b*p.h+h)*p.nq+r]=z==0?-INFINITY:m.slot(i)*0.6931471805599453f+logf(z);
+            p.lse[size_t(b*p.h+h)*p.nq+r]=z==0?-INFINITY:m.slot(i)*0.6931471805599453f+logf(z);
         if (z==0) l.slot(i)=1;
     }
     rt_fl<D,Q,col_l> co;
@@ -368,6 +342,13 @@ inline void launch(tensor<T> q, tensor<T> k, tensor<T> v, tensor<T> out,
     bool descending=causal && nq==nk && nq>=512 && (d==64 || d==128);
     detail::Args<T> p{q.data(),k.data(),v.data(),out.data(),lse.data(),
                       nq,nk,h,hk,offset,causal,descending,factor};
+    if (aligned && !(out.address()&15) && d!=32 && nk>=1024 &&
+        int64_t(hk)*d*2*(8192/d)<=UINT32_MAX) {
+        if (d==64) return detail::long_kv::submit<64,32>(p,b,stream);
+        if (d==256) return detail::long_kv::submit<256,16>(p,b,stream);
+        if (nq<512) return detail::long_kv::submit<128,16>(p,b,stream);
+        return detail::long_kv::submit<128,32>(p,b,stream);
+    }
     if (d==32) {
         if (aligned) submit<32,16,true>(p,b,stream);
         else submit<32,16,false>(p,b,stream);

@@ -200,6 +200,73 @@ def attentions(dtype, pad):
     return count
 
 
+def long_attention(dtype):
+    # Nq, Nkv, D, H, Hkv, offset, output-only displacement.
+    cases = [(129, 1025, 64, 6, 2, -13, 0), (513, 2049, 128, 4, 1, 1536, 0),
+             (129, 1025, 128, 4, 2, None, 0), (65, 1031, 256, 4, 1, 0, 0),
+             (33, 1024, 64, 4, 1, -(2**63), 0), (513, 1024, 128, 4, 1, 2**63-1, 0),
+             (129, 1025, 64, 4, 1, 17, 2), (513, 2049, 128, 4, 1, 1536, 17)]
+    for n, m, d, h, hk, off, extra in cases:
+        q = sample((1, n, h, d), dtype, 24)
+        k, v = [sample((1, m, hk, d), dtype, 24) for _ in range(2)]
+        y = Guard(q.shape, dtype, 24 + extra)
+        z = Guard((1, h, n), torch.float32, 17)
+        ref, log = attention_ref(q, k, v, off is not None, max(-n, min(m, off or 0)))
+        attention(q, k, v, y.value, off is not None, off or 0, lse=z.value)
+        diff = (y.value.float() - ref).norm()
+        assert diff <= (0.009 if dtype == torch.bfloat16 else 0.002) * ref.norm()
+        assert (y.value.transpose(1, 2)[log.isneginf()] == 0).all()
+        z.check(log)
+        torch.testing.assert_close(z.value, log, atol=3e-4, rtol=0)
+        gold = y.value.clone()
+        attention(q, k, v, y.value.fill_(math.nan), off is not None, off or 0)
+        y.check(gold, exact=True)
+    return len(cases)
+
+
+def concurrent_attention():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    ready = Barrier(4, timeout=60)
+
+    def worker(i):
+        jobs = []
+        for j in range(2):
+            device = (i + j) % 2
+            stream = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(stream):
+                dt = torch.float16 if i % 2 else torch.bfloat16
+                dim = (64, 128, 128, 256)[i]
+                n = 513 if i == 2 else 129
+                q = sample((1, n, 4, dim), dt, 24)
+                k, v = [sample((1, 1025, 1, dim), dt, 24) for _ in range(2)]
+                out, gold = torch.empty_like(q), torch.empty_like(q)
+                attention(q, k, v, gold, causal=bool(j))
+                x, prob = q.view(-1, dim), torch.empty_like(out.view(-1, dim))
+                ref = torch.softmax(x.float(), -1).to(dt)
+                jobs.append((device, stream, q, k, v, out, gold, x, prob, ref))
+            stream.synchronize()
+        ready.wait()
+        for _ in range(10):
+            for j, (dev, st, q, k, v, out, gold, x, prob, ref) in enumerate(jobs):
+                torch.cuda.set_stream(st)
+                torch.cuda.set_device(1-dev)
+                softmax(x, prob)
+                attention(q, k, v, out.fill_(math.nan), causal=bool(j))
+                assert torch.cuda.current_device() == 1-dev and torch.cuda.current_stream(dev) == st
+        for dev, st, q, k, v, out, gold, x, prob, ref in jobs:
+            st.synchronize()
+            assert torch.equal(out.view(torch.int16), gold.view(torch.int16))
+            torch.testing.assert_close(prob, ref, rtol=0.016, atol=0.001)
+        return jobs
+
+    with ThreadPoolExecutor(4) as pool:
+        runs = list(pool.map(worker, range(4)))
+    assert len({(dev, st.cuda_stream) for jobs in runs for dev, st, *_ in jobs}) == 8
+    print("PASS attention 4 threads, 8 streams, 2 devices, 10 iterations")
+
+
 def reject_attention(dtype, cross):
     q = sample((1, 17, 4, 32), dtype, 24)
     k = sample((1, 33, 2, 32), dtype, 24)
@@ -314,6 +381,7 @@ if __name__ == "__main__":
     torch.cuda.set_device(0)
     multi = torch.cuda.device_count() >= 2
     for dt in (torch.float16, torch.bfloat16):
+        print("PASS long attention", dt, long_attention(dt))
         repeat(dt)
         print("PASS attention", dt, sum(attentions(dt, p) for p in (24, 17)),
               "repeat=10 rejected", reject_attention(dt, multi))
@@ -321,3 +389,5 @@ if __name__ == "__main__":
                   for fn in (rotations, probabilities, normalization)]
         print("PASS", dt, "repeat=10 rotary softmax norm", counts, "rejected", invalid(dt, multi))
     print("PASS ops streams", streams(multi), "multi_device", multi)
+    if multi:
+        concurrent_attention()

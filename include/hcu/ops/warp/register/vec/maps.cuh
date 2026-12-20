@@ -10,6 +10,7 @@ template<class R>
 using reg = std::remove_cvref_t<R>;
 template<class R>
 concept tile = requires(reg<R>& t) { t.tiles[0][0].data[0]; } &&
+    !fp8_value<typename reg<R>::T> &&
     (std::is_same_v<typename reg<R>::layout,row_l> || std::is_same_v<typename reg<R>::layout,col_l>);
 
 template<class R>

@@ -14,6 +14,19 @@
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #endif
 
+#if defined(KITTENS_GFX938) || defined(BAD_FP8_GEMM)
+#include "kernels/hcu/gemm/fp8fp32/kernel.cuh"
+#endif
+#ifdef KITTENS_GFX938
+using E4 = hk_fp8::matrix<kittens::fp8e4m3>;
+using E5 = hk_fp8::matrix<kittens::bf8>;
+using Scale = hk_fp8::matrix<float>;
+static_assert(requires(E4 x, E5 y, hk_gemm::matrix out, Scale s, hipStream_t st) {
+    hk_fp8::launch(x,y,out,s,s);
+    hk_fp8::launch(y,x,s,s,s,st);
+});
+#endif
+
 void smoke_attention(hk_ops::tensor<kittens::bf16> q, hk_ops::tensor<kittens::bf16> out,
                      hk_ops::tensor<float> lse, hipStream_t stream) {
     hk_ops::attention::launch(q,q,q,out,true,0,std::nullopt,lse,stream);
@@ -234,3 +247,38 @@ __device__ void smoke_mask(rt_fl<32,48,col_l>& a, const rt_fl<32,48,col_l>& b) {
 #endif
     return;
 }
+
+#if defined(BAD_FP8_HEADER)
+#include "hcu/arch/gfx938/fp8.cuh"
+#elif defined(BAD_FP8_TARGET)
+kittens::fp8e4m3 unsupported;
+#elif defined(KITTENS_GFX938)
+static_assert(sizeof(fp8e4m3_2)==2 && sizeof(fp8e5m2_4)==4);
+static_assert(!std::is_convertible_v<float,bf8> && !std::is_convertible_v<bf8,float>);
+static_assert(sizeof(rt_base<bf8,col_l>)==8 && sizeof(rt_base<fp8e4m3,row_l>)==8);
+static_assert(st_fp8e4m3<32,64>::index(128)==136);
+__device__ void smoke_fp8(rt_fp8e4m3<16,32>& a, rt_fp8e5m2<16,32>& b, rt_fl<16,16,col_l>& d) {
+#if defined(BAD_FP8_ROW)
+    rt_fp8e4m3<16,16> bad;
+#elif defined(BAD_FP8_COL)
+    rt_fp8e5m2<16,32,col_l> bad;
+#elif defined(BAD_FP8_SWAP)
+    swap_layout_inplace(a);
+#elif defined(BAD_FP8_SLICE)
+    rt_fp8e4m3<32,16,col_l> tile;
+    subtile_inplace<16>(tile,0);
+#elif defined(BAD_FP8_K)
+    rt_fp8e5m2<16,64> other;
+    mma_ABt(d,a,other,d);
+#elif defined(BAD_FP8_BF)
+    rt_bf<16,32> other;
+    mma_ABt(d,a,other,d);
+#elif defined(BAD_FP8_HF)
+    rt_hf<16,32> other;
+    mma_ABt(d,a,other,d);
+#else
+    mma_ABt(d,a,b,d);
+#endif
+    return;
+}
+#endif

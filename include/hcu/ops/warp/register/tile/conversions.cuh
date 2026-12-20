@@ -70,21 +70,31 @@ struct register_rows {
     using T2 = dtype;
     Fragment (*tiles)[width];
 };
+template<fp8_value V, int R, int C, class L, class Fragment>
+struct register_rows<V,R,C,L,Fragment> {
+    using T = V;
+    using layout = L;
+    using dtype = typename rt_base<T,L>::dtype;
+    static constexpr int rows = R, cols = C;
+    static constexpr int height = R/rt_base<T,L>::rows, width = C/rt_base<T,L>::cols;
+    Fragment (*tiles)[width];
+};
 } // namespace detail
 
 // idx is in units of Rows. The parent must outlive the view.
 template<int Rows, class T, int R, int C, class L>
 __device__ inline auto subtile_inplace(rt<T,R,C,L>& src, int idx) {
-    static_assert(Rows>0 && Rows%16==0 && R%Rows==0, "Invalid register row slice");
-    return detail::register_rows<T,Rows,C,L,rt_base<T,L>>{src.tiles+idx*(Rows/16)};
+    static_assert(Rows>0 && Rows%rt_base<T,L>::rows==0 && R%Rows==0, "Invalid register row slice");
+    return detail::register_rows<T,Rows,C,L,rt_base<T,L>>{src.tiles+idx*(Rows/rt_base<T,L>::rows)};
 }
 template<int Rows, class T, int R, int C, class L>
 __device__ inline auto subtile_inplace(const rt<T,R,C,L>& src, int idx) {
-    static_assert(Rows>0 && Rows%16==0 && R%Rows==0, "Invalid register row slice");
-    return detail::register_rows<T,Rows,C,L,const rt_base<T,L>>{src.tiles+idx*(Rows/16)};
+    static_assert(Rows>0 && Rows%rt_base<T,L>::rows==0 && R%Rows==0, "Invalid register row slice");
+    return detail::register_rows<T,Rows,C,L,const rt_base<T,L>>{src.tiles+idx*(Rows/rt_base<T,L>::rows)};
 }
 
 template<class D, class S, class L>
+requires (!fp8_value<D> && !fp8_value<S>)
 __device__ inline void copy(rt_base<D,L>& dst, const rt_base<S,L>& src) {
     using convert = base_types::convertor<typename rt_base<D,L>::dtype,typename rt_base<S,L>::dtype>;
 #pragma unroll
@@ -94,7 +104,8 @@ __device__ inline void copy(rt_base<D,L>& dst, const rt_base<S,L>& src) {
 
 // A writable row view may be a temporary, as in copy(subtile_inplace(...), ...).
 template<class D, class S>
-requires requires(D& dst, const S& src) { dst.tiles[0][0]; src.tiles[0][0]; }
+requires requires(D& dst, const S& src) { dst.tiles[0][0]; src.tiles[0][0]; } &&
+         (!fp8_value<typename detail::reg<D>::T> && !fp8_value<typename S::T>)
 __device__ inline void copy(D&& dst, const S& src) {
     using Tile = std::remove_reference_t<D>;
     static_assert(Tile::rows==S::rows && Tile::cols==S::cols &&
@@ -107,12 +118,14 @@ __device__ inline void copy(D&& dst, const S& src) {
 }
 
 template<class T, class L>
+requires (!fp8_value<T>)
 __device__ inline void swap_layout(rt_base<T,detail::opposite<L>>& dst, const rt_base<T,L>& src) {
     detail::exchange_slots(dst,src);
     return;
 }
 
 template<class T, int R, int C, class L>
+requires (!fp8_value<T>)
 __device__ inline void swap_layout(rt<T,R,C,detail::opposite<L>>& dst, const rt<T,R,C,L>& src) {
 #pragma unroll
     for (int i=0; i<R/16; ++i)
@@ -121,9 +134,15 @@ __device__ inline void swap_layout(rt<T,R,C,detail::opposite<L>>& dst, const rt<
     return;
 }
 
+#ifdef KITTENS_GFX938
+template<fp8_value T, int R, int C, class L>
+__device__ inline void swap_layout(rt<T,R,C,detail::opposite<L>>&, const rt<T,R,C,L>&);
+#endif
+
 // Start the opposite-layout object's lifetime in the same storage. Use
 // the returned reference until the original layout has been restored.
 template<class T, class L>
+requires (!fp8_value<T>)
 __device__ inline auto& swap_layout_inplace(rt_base<T,L>& src) {
     using Out = rt_base<T,detail::opposite<L>>;
     Out tmp;
@@ -145,9 +164,9 @@ __device__ inline void transpose(rt<T,C,R,detail::opposite<L>>& dst, const rt<T,
     using Out = rt<T,C,R,detail::opposite<L>>;
     Out tmp;
 #pragma unroll
-    for (int i=0; i<R/16; ++i)
+    for (int i=0; i<Out::width; ++i)
 #pragma unroll
-        for (int j=0; j<C/16; ++j)
+        for (int j=0; j<Out::height; ++j)
 #pragma unroll
             for (int p=0; p<2; ++p) tmp.tiles[j][i].data[p] = src.tiles[i][j].data[p];
     ::new (static_cast<void*>(&dst)) Out(tmp);
@@ -156,6 +175,7 @@ __device__ inline void transpose(rt<T,C,R,detail::opposite<L>>& dst, const rt<T,
 
 // Separate non-overlapping tiles, same register layout.
 template<class T, int R, int C, class L>
+requires (!fp8_value<T>)
 __device__ inline void transpose_sep(rt<T,C,R,L>& dst, const rt<T,R,C,L>& src) {
 #pragma unroll
     for (int i=0; i<R/16; ++i)
@@ -165,6 +185,7 @@ __device__ inline void transpose_sep(rt<T,C,R,L>& dst, const rt<T,R,C,L>& src) {
 }
 
 template<class T, int R, int C, class L>
+requires (!fp8_value<T>)
 __device__ inline auto& transpose_inplace(rt<T,R,C,L>& tile) {
     static_assert(R==C, "In-place transpose requires a square tile");
 #pragma unroll

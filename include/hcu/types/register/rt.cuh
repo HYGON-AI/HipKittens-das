@@ -34,6 +34,22 @@ struct rt_base {
     __device__ T slot(int s) const { return (s & 1) ? data[s/2].y : data[s/2].x; }
 };
 
+#ifdef KITTENS_GFX938
+template<fp8_value Value, class Layout>
+struct rt_base<Value,Layout> {
+    using T = Value;
+    using layout = Layout;
+    static constexpr bool row = std::is_same_v<layout,row_l>;
+    static_assert(row || std::is_same_v<layout,col_l>, "Supported fragments: FP8 row_l or col_l");
+    static constexpr int rows = row ? 16 : 32, cols = row ? 32 : 16;
+    static constexpr int elements_per_thread = 8, packed_per_thread = 2, packed_per_tile = 2;
+    using dtype = fp8_pack<T,4>;
+    dtype data[2];
+    __device__ T& slot(int i) { return data[i/4].values[i%4]; }
+    __device__ T slot(int i) const { return data[i/4].values[i%4]; }
+};
+#endif
+
 template<class Value, int Rows, int Cols, class Layout = row_l>
 struct rt {
     using T = Value;
@@ -50,6 +66,24 @@ struct rt {
     static constexpr int packed_per_tile = 2;
     rt_base<T, layout> tiles[height][width];
 };
+
+#ifdef KITTENS_GFX938
+template<fp8_value Value, int Rows, int Cols, class Layout>
+struct rt<Value,Rows,Cols,Layout> {
+    using T = Value;
+    using layout = Layout;
+    using fragment = rt_base<T,layout>;
+    using dtype = typename fragment::dtype;
+    static constexpr int tile_size_row = fragment::rows, tile_size_col = fragment::cols;
+    static_assert(Rows>0 && Cols>0 && Rows%tile_size_row==0 && Cols%tile_size_col==0,
+                  "Invalid FP8 tile dimensions");
+    static constexpr int rows = Rows, cols = Cols, height = Rows/tile_size_row, width = Cols/tile_size_col;
+    static constexpr int packed_per_tile = 2;
+    fragment tiles[height][width];
+};
+template<int R, int C, class L = row_l> using rt_fp8e4m3 = rt<fp8e4m3,R,C,L>;
+template<int R, int C, class L = row_l> using rt_fp8e5m2 = rt<fp8e5m2,R,C,L>;
+#endif
 
 template<int R, int C, class L = row_l> using rt_bf = rt<bf16,R,C,L>;
 template<int R, int C, class L = row_l> using rt_hf = rt<half,R,C,L>;

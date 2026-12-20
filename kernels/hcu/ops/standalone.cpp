@@ -116,18 +116,19 @@ void check(int d, int pad, hipStream_t st) {
 // Uniform logits give an analytic reference for every prefix, including
 // negative offsets. Values encode both the KV head and feature coordinate.
 template<class T>
-void check_attention(int d, int pad, int hk, bool causal, int offset, hipStream_t st) {
-    constexpr int n=17, m=37, h=4;
+void check_attention(int d, int pad, int hk, bool causal, int offset, hipStream_t st,
+                     int n=17, int m=37, int h=4, int extra=0, bool graph=false) {
+    const int out_pad=pad+extra;
     const int size=n*h*d;
     vector<T> x(size+2*pad,quant<T>(0)), data(m*hk*d+2*pad,quant<T>(0));
-    vector<T> blank(size+2*pad,quant<T>(-123));
+    vector<T> blank(size+2*out_pad,quant<T>(-123));
     vector<float> logs(n*h+2*pad,-123);
     for (int i=0; i<m*hk*d; ++i) data[pad+i]=quant<T>(float(i%(hk*d)%127)/128);
-    for (int i=0; i<size; ++i) blank[pad+i]=quant<T>(NAN);
+    for (int i=0; i<size; ++i) blank[out_pad+i]=quant<T>(NAN);
     for (int i=0; i<n*h; ++i) logs[pad+i]=NAN;
     buffer<T> a(x), b(data), y(blank);
     buffer<float> l(logs);
-    tensor<T> q{a.ptr+pad,{1,n,h,d}}, k{b.ptr+pad,{1,m,hk,d}}, o{y.ptr+pad,{1,n,h,d}};
+    tensor<T> q{a.ptr+pad,{1,n,h,d}}, k{b.ptr+pad,{1,m,hk,d}}, o{y.ptr+out_pad,{1,n,h,d}};
     tensor<float> z=pad==17 ? tensor<float>{l.ptr+pad,{1,h,1,n}} : tensor<float>{l.ptr+pad,{1,h,n}};
     vector<double> gold(size);
     for (int i=0; i<n; ++i) {
@@ -140,12 +141,50 @@ void check_attention(int d, int pad, int hk, bool causal, int offset, hipStream_
     }
     attention::launch(q,k,k,o,causal,offset,std::nullopt,z,st);
     HK_CHECK(hipStreamSynchronize(st));
-    compare(y,pad,gold,true);
+    compare(y,out_pad,gold,true);
     auto actual=l.read();
     for (size_t i=0; i<logs.size(); ++i)
         if (actual[i]!=logs[i] && !(std::isfinite(logs[i]) && std::abs(actual[i]-logs[i])<1e-5f))
             throw std::runtime_error("attention LSE or guard mismatch");
+    if (graph) {
+        hipGraph_t g;
+        hipGraphExec_t exec;
+        HK_CHECK(hipStreamBeginCapture(st,hipStreamCaptureModeGlobal));
+        attention::launch(q,k,k,o,causal,offset,std::nullopt,z,st);
+        HK_CHECK(hipStreamEndCapture(st,&g));
+        size_t nodes=0;
+        HK_CHECK(hipGraphGetNodes(g,nullptr,&nodes));
+        if (nodes!=1) throw std::runtime_error("expected one attention node");
+        HK_CHECK(hipGraphInstantiate(&exec,g,nullptr,nullptr,0));
+        auto expected=y.read();
+        for (int i=0; i<10; ++i) {
+            HK_CHECK(hipMemsetAsync(o.data(),0xff,o.bytes(),st));
+            HK_CHECK(hipMemsetAsync(z.data(),0xff,z.bytes(),st));
+            HK_CHECK(hipGraphLaunch(exec,st));
+            HK_CHECK(hipStreamSynchronize(st));
+            if (std::memcmp(y.read().data(),expected.data(),y.n*sizeof(T)) ||
+                std::memcmp(l.read().data(),actual.data(),l.n*sizeof(float)))
+                throw std::runtime_error("attention graph replay mismatch");
+        }
+        HK_CHECK(hipGraphExecDestroy(exec));
+        HK_CHECK(hipGraphDestroy(g));
+        std::cout<<"PASS attention graph D="<<d<<" Nq="<<n<<" Nkv="<<m
+                 <<" nodes="<<nodes<<" replays=10\n";
+    }
     ++passed;
+    return;
+}
+
+template<class T>
+void long_attention(hipStream_t st) {
+    // Four specializations, including odd group ratio, empty prefixes and KV tails.
+    check_attention<T>(64,24,2,true,-13,st,129,1025,6,0,true);
+    check_attention<T>(128,24,1,true,1536,st,513,2049,4,0,true);
+    check_attention<T>(128,24,2,true,0,st,129,1025,4,0,true);
+    check_attention<T>(256,24,1,false,0,st,65,1031,4,0,true);
+    check_attention<T>(256,24,1,true,INT_MIN,st,65,1024);
+    for (int extra : {2,17})
+        check_attention<T>(128,24,1,true,INT_MAX,st,513,1025,4,extra);
     return;
 }
 
@@ -203,6 +242,8 @@ int main() try {
             check_attention<bf16>(d,pad,heads,causal,offset,st);
             check_attention<half>(d,pad,heads,causal,offset,st);
         }
+    long_attention<bf16>(st);
+    long_attention<half>(st);
     invalid<bf16>();
     invalid<half>();
     HK_CHECK(hipStreamDestroy(st));
