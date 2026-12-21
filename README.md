@@ -61,9 +61,21 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 
 ## gfx938 缩放 FP8 GEMM
 
-[纯 HIP 入口](kernels/hcu/gemm/fp8fp32/kernel.cuh)与独立扩展 `tk_fp8.so` 接受已量化的 OCP `E4M3FN` 和 `E5M2`，两侧可混用。C++ 对应 `kittens::fp8e4m3` 和 `kittens::bf8`。拒绝 FNUZ 和裸整型。`A[M,K]` 与 `Bt[N,K]` 的点积以 FP32 累加，依次乘 `scale_a`、`scale_b`，最后按最近偶数舍入到 BF16 或 FP16，也可直接输出 FP32。
+[纯 HIP 入口](kernels/hcu/gemm/fp8fp32/kernel.cuh)与独立扩展 `tk_fp8.so` 接受已量化的 OCP `E4M3FN` 和 `E5M2`，两侧可混用。C++ 对应 `kittens::fp8e4m3` 和 `kittens::bf8`。拒绝 FNUZ 和裸整型。`A[M,K]` 与 `Bt[N,K]` 的点积和缩放均以 FP32 计算，最终按最近偶数舍入到 BF16 或 FP16，也可直接输出 FP32。
 
-所有参数均须同卡、连续、自然对齐，输出不得与任何输入重叠。M、N、K 为正 int，64×64 网格不能超过 `INT_MAX` 块。两个 FP32 比例可各含一个元素，或分别按行 `[M,1]` 与按列 `[1,N]` 给出。Python 也接受 `[M]` 与 `[N]`，使用输入设备的当前流。
+所有张量须同卡、自然对齐，输出不得与任何输入重叠。除下述列主序比例外均要求行主序连续。M、N、K 为正 int，64×64 网格不能超过 `INT_MAX` 块。Python 使用输入设备的当前流。
+
+两个 FP32 比例是反量化乘数。整张量（T）各含一个元素，行列缩放（R）分别为 `[M,1]` 与 `[1,N]`，Python 也接受 `[M]` 与 `[N]`。这两种模式在完整点积后依次乘两个比例。分组模式将 K 每 128 个元素分为一组，尾组按实际长度计算。每组点积乘该组两个比例的乘积并累加，最后统一转为输出类型。令 `mg, ng, kg` 分别为 M、N、K 除以 128 向上取整。
+
+| 分组模式 | `scale_a` | `scale_b` |
+|---|---|---|
+| B128，逐行 × 权重块 | `[M,kg]` | `[ng,kg]` |
+| B2D，双端块 | `[mg,kg]` | `[ng,kg]` |
+| G128，逐行 × 逐列 | `[M,kg]` | `[N,kg]` |
+
+分组比例必须是二维。K > 128 时可按形状自动识别行主序分组。K ≤ 128 时默认只接受 T/R。任意 K 均可在 Python 指定仅限关键字的 `group_k=128`（默认 `None`），或在 C++ 的比例参数之后、可选流之前传入 `hk_fp8::group_k::k128`。
+
+B128 也支持零拷贝列主序激活比例。Python 传逻辑 `[M,kg]`、步长 `(1,M)` 的稠密视图，拒绝带空洞的切片。C++ 传物理连续 `[kg,M]` 并指定 `hk_fp8::group_k::k128_col_a`。此时第 u 行第 g 组位于 `g*M+u`。
 
 ```python
 import torch
@@ -75,6 +87,10 @@ out = torch.empty(128, 64, dtype=torch.bfloat16, device="cuda")
 sa = torch.full((128, 1), 0.5, device="cuda")
 sb = torch.ones(1, 64, device="cuda")
 tk_fp8.dispatch_scaled_mm(a, bt, out, sa, sb)
+
+sa_f = torch.full((32, 128), 0.5, device="cuda").T
+sb_block = torch.ones(1, 32, device="cuda")
+tk_fp8.dispatch_scaled_mm(a, bt, out, sa_f, sb_block, group_k=128)
 ```
 
 ```cpp
@@ -89,7 +105,7 @@ void run(kittens::fp8e4m3* a, kittens::bf8* bt, kittens::bf16* out,
 }
 ```
 
-任一维非 64 倍数时用 64² 掩码块。整块按网格和整除条件选 256×128×64、128×128×128 或 64²×128/64。大中块的 16 位输出在 16 B 对齐时合并写回。K 为 128 的倍数时，至多 4 个 64² 块且 K ≥ 4096，或至多 32 块且 K ≥ 8192，启用确定性 Split-K。FP8 独立缓存每卡最多 4×4 MiB，用事件保护跨流复用，争用时临时异步分配。图捕获退回单核 64²×128，浮点求和次序与分片路径可能不同。
+任一维非 64 倍数时用 64² 掩码块。分组整块使用 128×128×64 或 64²×128/64。T/R 整块按网格和整除条件选 256×128×64、128×128×128 或 64²×128/64。T/R 大中块的 16 位输出在 16 B 对齐时合并写回。各模式在 K 为 128 的倍数时，至多 4 个 64² 块且 K ≥ 4096，或至多 32 块且 K ≥ 8192，启用确定性 Split-K。FP8 独立缓存每卡最多 4×4 MiB，用事件保护跨流复用，争用时临时异步分配。图捕获退回单核 64²×128，浮点求和次序与分片路径可能不同。
 
 ## RoPE、Softmax 和归一化
 

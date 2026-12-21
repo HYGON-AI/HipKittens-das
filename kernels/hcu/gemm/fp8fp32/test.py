@@ -83,6 +83,70 @@ def negatives():
     return len(bad)
 
 
+def groups():
+    # Signed dyadic scales make every group sum exact in FP32.
+    count = 0
+    for m, n, k in ((1, 1, 1), (17, 33, 65), (64, 64, 128), (127, 129, 97),
+                    (256, 128, 384), (2048, 2048, 64), (2048, 2176, 192),
+                    (513, 1025, 2017), (64, 64, 32768)):
+        mg, ng, kg = ((d+127)//128 for d in (m, n, k))
+        a, b = (operand(d, k, t, 17) for d, t in zip((m, n), INPUTS))
+        for mode in ("B128", "F", "B2D", "G128"):
+            rows, cols = (mg if mode == "B2D" else m), (n if mode == "G128" else ng)
+            sa = torch.randint(-2, 3, (rows, kg), device="cuda").float() / 4
+            sb = torch.randint(-2, 3, (cols, kg), device="cuda").float() / 4
+            if mode == "F":
+                sa = sa.T.contiguous().T
+            ref = torch.zeros(m, n, device="cuda")
+            for g in range(kg):
+                j = slice(g*128, (g+1)*128)
+                left, right = sa[:, g], sb[:, g]
+                if rows != m:
+                    left = left.repeat_interleave(128)[:m]
+                if cols != n:
+                    right = right.repeat_interleave(128)[:n]
+                ref += (a[:, j].float() @ b[:, j].float().T) * left[:, None] * right
+            for dtype in OUTPUTS:
+                buf = torch.full((m*n+34,), -123., dtype=dtype, device="cuda")
+                out = buf[17:-17].view(m, n).fill_(float("nan"))
+                scaled(a, b, out, sa, sb, group_k=128)
+                assert torch.equal(out, ref.to(dtype)), (mode, m, n, k, dtype)
+                if k > 128:
+                    out.fill_(float("nan"))
+                    scaled(a, b, out, sa, sb)
+                    assert torch.equal(out, ref.to(dtype))
+                assert (buf[:17] == -123).all() and (buf[-17:] == -123).all()
+                count += 1
+    return count
+
+
+def reject_groups():
+    a, b = (operand(64, 192, t, 0) for t in INPUTS)
+    y = torch.full((64, 64), -123., device="cuda")
+    sa = torch.ones(64, 2, device="cuda")
+    sb = torch.ones(1, 2, device="cuda")
+    f = sa.T.contiguous().T
+    bad = [(sa, sb, k) for k in (True, False, 128., 64, 129, "128", 2**80)]
+    bad.extend([(sa.flatten(), sb, 128), (sa, sb.flatten(), None), (sa, sb[0, 0], 128),
+                (sa, sb.T, 128), (sa[:, :1], sb, 128), (sa[:63], sb, None),
+                (torch.ones(2, 65, device="cuda").T[:64], sb, None),
+                (torch.ones(2, 128, device="cuda").T[::2], sb, 128),
+                (f, sa, 128), (sa, f, 128), (sa.half(), sb, None),
+                (torch._neg_view(f), sb, 128), (y[:2].T, sb, 128),
+                (sa, y[-1:, -2:], None)])
+    if torch.cuda.device_count() > 1:
+        bad.append((f.to("cuda:1"), sb, 128))
+    for left, right, tag in bad:
+        try:
+            scaled(a, b, y, left, right, group_k=tag)
+        except (ValueError, TypeError, RuntimeError):
+            pass
+        else:
+            raise AssertionError("accepted invalid grouped arguments")
+        assert (y == -123).all() and torch.cuda.current_device() == 0
+    return len(bad)
+
+
 def capture():
     a, b = (operand(64, 4096, t, 0) for t in INPUTS)
     s = torch.ones((1, 1), device="cuda")
@@ -118,22 +182,45 @@ def concurrent():
                     x = torch.randn(128, 2048, device="cuda").bfloat16()
                     c = torch.empty(128, 128, dtype=x.dtype, device="cuda")
                     prob = torch.empty_like(c)
-                    jobs.append((stream, a, b, sa, sb, y, expected, x, c, prob))
+                    # K is split into 128-wide groups. Rotate through all layouts.
+                    kg = k // 128
+                    mode = (w + i + dev) % 4
+                    rows, cols = (1 if mode == 2 else m), (m if mode == 3 else 1)
+                    left = torch.full((rows, kg), .25, device="cuda")
+                    right = torch.full((cols, kg), -.5, device="cuda")
+                    if mode == 1:
+                        left = left.T.contiguous().T
+                    grouped = torch.empty_like(y)
+                    gold = (a.float() @ b.float().T) * -.125
+                    jobs.append((stream, a, b, sa, sb, y, expected, x, c, prob,
+                                 left, right, grouped, gold))
         barrier.wait()
-        for _ in range(10):
-            for stream, a, b, sa, sb, y, expected, x, c, prob in jobs:
+        for step in range(24):
+            for stream, a, b, sa, sb, y, expected, x, c, prob, left, right, grouped, gold in jobs:
                 with torch.cuda.stream(stream):
                     y.fill_(float("nan"))
                     with torch.cuda.device((stream.device.index+1) % devices):
                         saved = torch.cuda.current_device()
+                        active = torch.cuda.current_stream(stream.device)
                         scaled(a, b, y, sa, sb)
+                        scaled(a, b, grouped, left, right)
+                        if step % 4 == 0:
+                            try:
+                                alias = grouped.flatten()[:left.numel()].view(left.shape)
+                                scaled(a, b, grouped, alias, right)
+                            except (ValueError, RuntimeError):
+                                pass
+                            else:
+                                raise AssertionError("accepted overlapping grouped scale")
                         tk_kernel.dispatch_micro(x, x, c)
                         tk_ops.dispatch_softmax(c, prob)
                         assert torch.cuda.current_device() == saved
-        for stream, a, b, sa, sb, y, expected, x, c, prob in jobs:
+                        assert torch.cuda.current_stream(stream.device) == active
+        for stream, a, b, sa, sb, y, expected, x, c, prob, left, right, grouped, gold in jobs:
             stream.synchronize()
             with torch.cuda.stream(stream):
                 assert torch.equal(y.view(torch.int32), expected.view(torch.int32))
+                assert torch.equal(grouped, gold)
                 assert torch.allclose(c.float(), x.float() @ x.float().T, atol=.02, rtol=.005)
                 assert torch.allclose(prob.float(), c.float().softmax(-1), atol=.004, rtol=.005)
         assert torch.cuda.current_device() == before
@@ -149,5 +236,6 @@ if __name__ == "__main__":
     for args in product(CASES, INPUTS, INPUTS, (False, True)):
         check(*args)
     print(f"PASS FP8 guards={len(CASES)*48} rejected={negatives()}")
+    print(f"PASS grouped guards={groups()} rejected={reject_groups()}")
     capture()
-    print(f"PASS graph=10 mixed threads=4 streams=2 devices={concurrent()}")
+    print(f"PASS graph=10 mixed threads=4 streams=2 devices={concurrent()} rounds=24")

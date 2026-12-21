@@ -24,6 +24,10 @@ using Scale = hk_fp8::matrix<float>;
 static_assert(requires(E4 x, E5 y, hk_gemm::matrix out, Scale s, hipStream_t st) {
     hk_fp8::launch(x,y,out,s,s);
     hk_fp8::launch(y,x,s,s,s,st);
+    hk_fp8::launch(x,y,out,s,s,0);
+    hk_fp8::launch(x,y,out,s,s,nullptr);
+    hk_fp8::launch(x,y,out,s,s,hk_fp8::group_k::k128);
+    hk_fp8::launch(y,x,s,s,s,hk_fp8::group_k::k128_col_a,st);
 });
 #endif
 
