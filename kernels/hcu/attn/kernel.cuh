@@ -5,6 +5,7 @@
 #include "long.cuh"
 #include <algorithm>
 #include <optional>
+#include <tuple>
 
 namespace hk_ops::attention {
 namespace detail {
@@ -312,42 +313,16 @@ inline void submit(Args<T> p, int b, hipStream_t stream) {
     HK_CHECK(hipGetLastError());
     return;
 }
-} // namespace detail
 
-// Dense B,N,H,D. Inputs, dot products and scaled logits must be finite.
-// The causal window includes k <= q + causal_offset. Empty rows emit 0 and -Inf.
 template<class T>
-requires (std::is_same_v<T,kittens::bf16> || std::is_same_v<T,kittens::half>)
-inline void launch(tensor<T> q, tensor<T> k, tensor<T> v, tensor<T> out,
-                   bool causal=false, int64_t causal_offset=0,
-                   std::optional<float> scale=std::nullopt, tensor<float> lse={},
-                   hipStream_t stream=nullptr) {
-    using hk_ops::detail::require;
-    using detail::submit;
-    require(q.rank()==4 && k.rank()==4 && q.matches(out) && k.matches(v),
-            "expected Q/O and K/V pairs in B,N,H,D layout");
-    int b=q.dim(0), nq=q.dim(1), nk=k.dim(1), h=q.dim(2), hk=k.dim(2), d=q.cols();
-    require(b==k.dim(0) && d==k.cols() && h%hk==0,"incompatible attention heads or shapes");
-    require(d==32 || d==64 || d==128 || d==256,"unsupported attention head dimension");
-    require(!lse || ((lse.rank()==3 || (lse.rank()==4 && lse.dim(2)==1)) &&
-            lse.dim(0)==b && lse.dim(1)==h && lse.cols()==nq),"expected LSE [B,H,Nq] or [B,H,1,Nq]");
-    require(causal || causal_offset==0,"causal offset requires causal attention");
-    // Leave room for the rounded block end and signed diagonal arithmetic.
-    require(nq<=(1<<28) && nk<=(1<<28) && int64_t(b)*h*nq<=INT_MAX,"attention index overflow");
-    int offset=int(std::clamp(causal_offset,-int64_t(nq),int64_t(nk)));
-    float factor=scale.value_or(1.f/std::sqrt(float(d)));
-    require(std::isfinite(factor),"attention scale must be finite");
-    hk_ops::detail::validate<T>(stream,{q,k,v},{out},lse);
-    bool aligned=((q.address()|k.address()|v.address())&15)==0;
-    bool descending=causal && nq==nk && nq>=512 && (d==64 || d==128);
-    detail::Args<T> p{q.data(),k.data(),v.data(),out.data(),lse.data(),
-                      nq,nk,h,hk,offset,causal,descending,factor};
-    if (aligned && !(out.address()&15) && d!=32 && nk>=1024 &&
-        int64_t(hk)*d*2*(8192/d)<=UINT32_MAX) {
-        if (d==64) return detail::long_kv::submit<64,32>(p,b,stream);
-        if (d==256) return detail::long_kv::submit<256,16>(p,b,stream);
-        if (nq<512) return detail::long_kv::submit<128,16>(p,b,stream);
-        return detail::long_kv::submit<128,32>(p,b,stream);
+inline void dispatch(Args<T> p, int b, int d, bool aligned, bool use_long, hipStream_t stream) {
+    int nq=p.nq, nk=p.nk;
+    bool causal=p.causal;
+    if (use_long) {
+        if (d==64) return long_kv::submit<64,32>(p,b,stream);
+        if (d==256) return long_kv::submit<256,16>(p,b,stream);
+        if (nq<512) return long_kv::submit<128,16>(p,b,stream);
+        return long_kv::submit<128,32>(p,b,stream);
     }
     if (d==32) {
         if (aligned) submit<32,16,true>(p,b,stream);
@@ -366,5 +341,44 @@ inline void launch(tensor<T> q, tensor<T> k, tensor<T> v, tensor<T> out,
         else submit<256,16,false>(p,b,stream);
     }
     return;
+}
+} // namespace detail
+
+// Dense B,N,H,D. Inputs, dot products and scaled logits must be finite.
+// The causal window includes k <= q + causal_offset. Empty rows emit 0 and -Inf.
+template<class T>
+requires (std::is_same_v<T,kittens::bf16> || std::is_same_v<T,kittens::half>)
+inline void launch(tensor<T> q, tensor<T> k, tensor<T> v, tensor<T> out,
+                   bool causal=false, int64_t causal_offset=0,
+                   std::optional<float> scale=std::nullopt, tensor<float> lse={},
+                   hipStream_t stream=nullptr) {
+    using hk_ops::detail::require;
+    require(q.rank()==4 && k.rank()==4 && q.matches(out) && k.matches(v),
+            "expected Q/O and K/V pairs in B,N,H,D layout");
+    int b=q.dim(0), nq=q.dim(1), nk=k.dim(1), h=q.dim(2), hk=k.dim(2), d=q.cols();
+    require(b==k.dim(0) && d==k.cols() && h%hk==0,"incompatible attention heads or shapes");
+    require(d==32 || d==64 || d==128 || d==256,"unsupported attention head dimension");
+    require(!lse || ((lse.rank()==3 || (lse.rank()==4 && lse.dim(2)==1)) &&
+            lse.dim(0)==b && lse.dim(1)==h && lse.cols()==nq),"expected LSE [B,H,Nq] or [B,H,1,Nq]");
+    require(causal || causal_offset==0,"causal offset requires causal attention");
+    // Leave room for the rounded block end and signed diagonal arithmetic.
+    require(nq<=(1<<28) && nk<=(1<<28) && int64_t(b)*h*nq<=INT_MAX,"attention index overflow");
+    int offset=int(std::clamp(causal_offset,-int64_t(nq),int64_t(nk)));
+    float factor=scale.value_or(1.f/std::sqrt(float(d)));
+    require(std::isfinite(factor),"attention scale must be finite");
+    hk_ops::detail::validate<T>(stream,{q,k,v},{out},lse);
+    bool aligned=((q.address()|k.address()|v.address())&15)==0;
+    bool descending=causal && nq==nk && nq>=512 && (d==64 || d==128);
+    detail::Args<T> p{q.data(),k.data(),v.data(),out.data(),lse.data(),
+                      nq,nk,h,hk,offset,causal,descending,factor};
+    bool use_long=aligned && !(out.address()&15) && d!=32 && nk>=1024 &&
+        int64_t(hk)*d*2*(8192/d)<=UINT32_MAX;
+    // Instantiate both existing dispatch paths before the wide Q kernels.
+    // Interleaving them changes register allocation in gfx938 fallback kernels.
+    constexpr auto paths=std::make_tuple(&detail::dispatch<kittens::bf16>,
+                                         &detail::dispatch<kittens::half>);
+    if (use_long && d==256 && nq>=512)
+        return detail::long_kv::submit<256,32>(p,b,stream);
+    return std::get<decltype(&detail::dispatch<T>)>(paths)(p,b,d,aligned,use_long,stream);
 }
 } // namespace hk_ops::attention
