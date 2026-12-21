@@ -185,4 +185,9 @@ __device__ inline void center_rows(X& x) {
 
 FP16 采用最近偶数舍入，常规测试对照 FP32 矩阵乘法转 FP16 的结果，使用 `atol=rtol=1e-3`。两种架构的部分全对齐整块复用 LDS 做 16 B 合并写回。输出偏移导致未对齐时使用标量写回。FP16 在上述小网格范围内还对至多 32 个块且 K > 6144 的输入启用确定性 Split-K。
 
-[上游来源与适配范围](docs/upstream.md) · [MIT 许可](LICENSE)
+## 上游来源
+本项目选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens.git) 的接口和算子示例，遵循 [MIT 许可证](LICENSE)。
+- 上游分支: main
+- 上游 Commit: aa66af163255c742201f6c2b1dfc81b6cb9b09eb
+- Modified by Hygon Information Technology Co., Ltd.
+- [上游来源与适配范围](docs/upstream.md)
