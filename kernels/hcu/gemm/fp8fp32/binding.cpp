@@ -9,16 +9,21 @@ namespace {
 struct view {
     uint64_t ptr;
     int device, rows, cols;
+    bool matrix, contiguous;
     py::object dtype;
 
     view(const py::module_& torch, const py::object& x, bool scale=false, bool column=false) {
         if (!py::isinstance(x,torch.attr("Tensor")) || !x.attr("is_cuda").cast<bool>() ||
             x.attr("layout").ptr()!=torch.attr("strided").ptr() ||
-            !x.attr("is_contiguous")().cast<bool>() || x.attr("is_neg")().cast<bool>())
-            throw py::value_error("expected contiguous GPU tensor without negative view bit");
+            x.attr("is_neg")().cast<bool>())
+            throw py::value_error("expected a strided GPU tensor without negative view bit");
+        contiguous=x.attr("is_contiguous")().cast<bool>();
+        if (!contiguous && !column)
+            throw py::value_error("expected contiguous GPU tensor");
         device=x.attr("device").attr("index").cast<int>();
         dtype=x.attr("dtype");
         const py::tuple shape=x.attr("shape");
+        matrix=shape.size()==2;
         auto dim=[&](int i) {
             int64_t n=shape[i].cast<int64_t>();
             if (n<=0 || n>INT_MAX) throw py::value_error("invalid dimension");
@@ -44,12 +49,26 @@ struct view {
 };
 
 void dispatch(const py::object& a, const py::object& bt, const py::object& out,
-              const py::object& scale_a, const py::object& scale_b) {
+              const py::object& scale_a, const py::object& scale_b, const py::object& group_k) {
+    const bool explicit_group=!group_k.is_none();
+    if (explicit_group && (!PyLong_CheckExact(group_k.ptr()) || !group_k.equal(py::int_(128))))
+        throw py::value_error("group_k must be None or the integer 128");
     auto torch=py::module_::import("torch");
     const view x(torch,a), y(torch,bt), z(torch,out);
     const view sa(torch,scale_a,true,true), sb(torch,scale_b,true);
     for (int dev : {y.device,z.device,sa.device,sb.device})
         if (dev!=x.device) throw py::value_error("expected tensors on the same GPU");
+
+    const int kg=1+(x.cols-1)/128;
+    const bool grouped=explicit_group || (kg>1 && sa.cols==kg && sb.cols==kg);
+    if (grouped && (!sa.matrix || !sb.matrix || sa.cols!=kg || sb.cols!=kg))
+        throw py::value_error("expected rank-2 scales with one column per K group");
+    if (!sa.contiguous) {
+        if (!grouped || sa.rows!=x.rows || sb.rows!=1+(y.rows-1)/128 ||
+            scale_a.attr("stride")(0).cast<int64_t>()!=1 ||
+            scale_a.attr("stride")(1).cast<int64_t>()!=x.rows)
+            throw py::value_error("only B128 permits a dense column-major scale_a");
+    }
 
     auto e5=[&](const view& v) {
         if (v.dtype.ptr()==torch.attr("float8_e4m3fn").ptr()) return false;
@@ -62,7 +81,16 @@ void dispatch(const py::object& a, const py::object& bt, const py::object& out,
     auto submit=[&]<class A, class B>() {
         auto run=[&]<class D>() {
             py::gil_scoped_release release;
-            hk_fp8::launch(x.as<A>(),y.as<B>(),z.as<D>(),sa.as<float>(),sb.as<float>(),stream);
+            if (sa.contiguous && !explicit_group) {
+                hk_fp8::launch(x.as<A>(),y.as<B>(),z.as<D>(),sa.as<float>(),sb.as<float>(),stream);
+            } else if (!sa.contiguous) {
+                auto physical=kittens::make_gl<hk_fp8::matrix<float>>(sa.ptr,1,1,kg,x.rows);
+                hk_fp8::launch(x.as<A>(),y.as<B>(),z.as<D>(),physical,sb.as<float>(),
+                               hk_fp8::group_k::k128_col_a,stream);
+            } else {
+                hk_fp8::launch(x.as<A>(),y.as<B>(),z.as<D>(),sa.as<float>(),sb.as<float>(),
+                               hk_fp8::group_k::k128,stream);
+            }
             return;
         };
         if (z.dtype.ptr()==torch.attr("bfloat16").ptr()) run.template operator()<kittens::bf16>();
@@ -87,6 +115,6 @@ void dispatch(const py::object& a, const py::object& bt, const py::object& out,
 
 PYBIND11_MODULE(tk_fp8,m) {
     m.def("dispatch_scaled_mm",&dispatch,py::arg("a"),py::arg("bt"),py::arg("out"),
-          py::arg("scale_a"),py::arg("scale_b"));
+          py::arg("scale_a"),py::arg("scale_b"),py::kw_only(),py::arg("group_k")=py::none());
     return;
 }
