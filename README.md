@@ -139,7 +139,7 @@ tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
 
 ## FlashAttention / GQA 前向
 
-`tk_ops.dispatch_attention(q, k, v, out, causal=False, causal_offset=0, scale=None, lse=None)`
+`tk_ops.dispatch_attention(q, k, v, out, causal=False, causal_offset=0, scale=None, lse=None, *, window_left=-1, window_right=-1)`
 在输入设备当前流异步写入 `out` 和可选的 `lse`，返回 `None`。
 [纯 HIP C++20 入口](kernels/hcu/attn/kernel.cuh) 为
 `hk_ops::attention::launch(q,k,v,out,causal,causal_offset,scale,lse,stream)`。
@@ -148,8 +148,8 @@ tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
 - Q、O 为 `[B,Nq,H,D]`，K、V 为 `[B,Nkv,Hkv,D]`。四者同为 BF16 或 FP16。D 可取 32、64、128、256。H 是 Hkv 的正整数倍，查询头 h 读取键值头 `h / (H / Hkv)`（整除），支持 MHA、GQA 和 MQA。
 - 可选 FP32 LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`，保存自然对数底的 log-sum-exp。所有张量必须连续、同卡、自然对齐，禁止负视图位，输出与任何输入或其他输出不得重叠。维度均为正，序列长度最多 `2^28`，展平行数和网格块数不超过 `INT_MAX`。
 - 默认缩放系数为 `1/sqrt(D)`，也可传有限正数、负数或零。要求输入、FP32 点积和缩放后的分数（含以 2 为底的指数换算）有限。快速最大值和概率舍入仅面向有限分数与内部负无穷掩码，不保证 NaN、Inf 传播或 FP32 溢出行为。
-- 因果模式保留 `k_idx <= q_idx + causal_offset`，默认左上对齐。传 `Nkv-Nq` 即右下对齐。偏移按有符号 64 位裁剪至 `[-Nq,Nkv]`。全掩码行输出零和负无穷 LSE。非因果调用要求偏移为零。每块均按新行最大值重缩放历史累加量，无 dropout。
-- 当 `Nkv >= 1024`、D 为 64/128/256、Q/K/V/O 均为 16 B 对齐且单块字节跨度可用 32 位表示时，[长序列路径](kernels/hcu/attn/long.cuh) 将 K 和 V 分段直写同一块 16 KiB 共享内存，支持非整除尾块。其余输入沿用通用路径。
+- 因果模式保留 `k_idx <= q_idx + causal_offset`，默认左上对齐。传 `Nkv-Nq` 即右下对齐。无窗时偏移按有符号 64 位裁剪至 `[-Nq,Nkv]`。全掩码行输出零和负无穷 LSE。无窗非因果调用要求偏移为零。每块均按新行最大值重缩放历史累加量，无 dropout。
+- 无窗稠密输入中，当 `Nkv >= 1024`、D 为 64/128/256、Q/K/V/O 均为 16 B 对齐且单块字节跨度可用 32 位表示时，[长序列路径](kernels/hcu/attn/long.cuh) 将 K 和 V 分段直写同一块 16 KiB 共享内存，支持非整除尾块。其余输入沿用通用路径。
 
 ```python
 import torch
@@ -160,6 +160,25 @@ k, v = [torch.randn(1, 65, 2, 128, dtype=q.dtype, device=q.device) for _ in rang
 out = torch.empty_like(q)
 lse = torch.empty(1, 8, 17, device=q.device, dtype=torch.float32)
 tk_ops.dispatch_attention(q, k, v, out, causal=True, causal_offset=65-17, lse=lse)
+```
+
+### 滑动窗口与变长序列
+
+左右半径为负表示该侧无界，否则保留中心 `c` 两侧指定距离内的键，包含端点。因果时右半径强制为 0。稠密中心为 `q_idx + causal_offset`，启用窗口时先计算对角线边界再裁剪。C++ 在 `out` 后插入 `hk_ops::attention::window{left,right}` 即可使用窗口，原无窗重载不变。
+
+`tk_ops.dispatch_attention_varlen(q, k, v, out, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False, scale=None, lse=None, *, window_left=-1, window_right=-1)` 按段右下对齐，中心为段内 `q_idx + nk - nq`。Q/O 为 `[Tq,H,D]`，K/V 为 `[Tk,Hkv,D]`，可选 FP32 LSE 为 `[H,Tq]`。沿用上面的类型、存储及空行规则。Tq 为正，允许 Tk 为零，二者均不超过 `2^28`。
+
+- 两个前缀为同卡连续 int32 向量 `[B+1]`，`1 <= B <= 2^27`。调用方保证从 0 开始、单调不减、末项不超过对应容量，执行期间只读。可含空段，预分配尾部不写。主机传入的段长上界不超过 `2^28`，Q 上界为正，K 上界非负。整数参数不接受布尔值。
+- C++ 用 `hk_ops::attention::launch_varlen(q,k,v,out,cu_q,cu_k,max_q,max_k,causal,win,scale,lse,stream)`。前缀传 `prefix_view{ptr,size}`，K/V 可传三阶张量或 [kv_view<T>](kernels/hcu/attn/varlen.cuh) 的连续视图 `{ptr,Tk,Hkv,D}`，空 KV 可传空指针。设备端局部越界检查不替代调用方的前缀校验。发射不回读前缀，支持单节点图捕获。
+- 窗口和变长入口在上述对齐及跨度条件下，D=64 且 K 上界至少 256 或 D 为 128/256 时使用长核，其余走通用核。
+
+```python
+# 沿用上例的张量，先做稠密滑窗，再将缓冲划分成两段。
+tk_ops.dispatch_attention(q, k, v, out, causal=True, causal_offset=48, window_left=15)
+cq = torch.tensor([0, 1, 17], dtype=torch.int32, device=q.device)
+ck = torch.tensor([0, 32, 65], dtype=torch.int32, device=q.device)
+tk_ops.dispatch_attention_varlen(q[0], k[0], v[0], out[0], cq, ck, 16, 33,
+                                 causal=True, window_left=15, lse=lse[0])
 ```
 
 ## Wave64 寄存器与共享向量

@@ -31,6 +31,15 @@ static_assert(requires(E4 x, E5 y, hk_gemm::matrix out, Scale s, hipStream_t st)
 });
 #endif
 
+static_assert(requires(hk_ops::tensor<kittens::half> x, hk_ops::tensor<float> lse,
+                       hk_ops::attention::prefix_view p, hk_ops::attention::window win) {
+    hk_ops::attention::launch(x,x,x,x,false,0,std::nullopt,lse,0);
+    hk_ops::attention::launch(x,x,x,x,win,true,1,std::nullopt,lse,nullptr);
+    hk_ops::attention::launch_varlen(x,x,x,x,p,p,1,1);
+    hk_ops::attention::launch_varlen(x,x,x,x,p,p,1,1,true,win,std::nullopt,lse,0);
+    hk_ops::attention::launch_varlen(x,x,x,x,p,p,1,1,false,{},std::nullopt,lse,nullptr);
+});
+
 void smoke_attention(hk_ops::tensor<kittens::bf16> q, hk_ops::tensor<kittens::bf16> out,
                      hk_ops::tensor<float> lse, hipStream_t stream) {
     hk_ops::attention::launch(q,q,q,out,true,0,std::nullopt,lse,stream);

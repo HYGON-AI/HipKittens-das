@@ -227,6 +227,52 @@ void invalid() {
     reject([&]{ attention::launch(q,q,q,o,true,0,1.f,{reinterpret_cast<float*>(dst.ptr+256),{1,2,4}}); });
     return;
 }
+template<class T>
+void windows(hipStream_t st) {
+    using namespace hk_ops::attention;
+    constexpr int n=64, d=64;
+    buffer<T> a(vector<T>(n*d,quant<T>(0))), y(vector<T>(n*d,quant<T>(NAN)));
+    buffer<float> l(n);
+    tensor<T> x{a.ptr,{1,n,1,d}}, out{y.ptr,{1,n,1,d}};
+    tensor<float> z{l.ptr,{1,1,n}};
+    auto check_rows=[&](bool upper) {
+        HK_CHECK(hipStreamSynchronize(st));
+        auto values=l.read();
+        for (int i=0; i<n; ++i) {
+            float ref=std::log(float(upper?n-i:n));
+            if (!(std::abs(values[i]-ref)<3e-4f)) throw std::runtime_error("window diagonal");
+        }
+        ++passed;
+    };
+    launch(x,x,x,out,window{600'000'000,0},false,600'000'000,std::nullopt,z,st);
+    check_rows(true);
+    launch(x,x,x,out,window{INT_MAX,INT_MAX},false,0,std::nullopt,z,st);
+    check_rows(false);
+    tensor<T> q{a.ptr,{n,1,d}}, o{y.ptr,{n,1,d}};
+    tensor<float> ls{l.ptr,{1,n}};
+    buffer<int32_t> cs(vector<int32_t>{0,0,n}), zeros(vector<int32_t>{0,0,0});
+    prefix_view c{cs.ptr,3}, empty{zeros.ptr,3};
+    launch_varlen(q,q,q,o,c,c,n,n,false,{},std::nullopt,ls,st);
+    check_rows(false);
+    kv_view<T> nil{nullptr,0,1,d};
+    launch_varlen(q,nil,nil,o,c,empty,n,0,true,{},std::nullopt,ls,st);
+    HK_CHECK(hipStreamSynchronize(st));
+    for (auto v : y.read()) if (expand(v)!=0) throw std::runtime_error("empty KV output");
+    for (auto v : l.read()) if (v!=-INFINITY) throw std::runtime_error("empty KV LSE");
+    ++passed;
+    auto reject=[&](auto fn) {
+        try { fn(); } catch (const std::invalid_argument&) { ++rejected; return; }
+        throw std::runtime_error("accepted invalid packed attention");
+    };
+    reject([&]{ launch_varlen(q,q,q,o,c,c,0,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{cs.ptr,2},n,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{nullptr,3},n,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{reinterpret_cast<int32_t*>(y.ptr),3},n,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{reinterpret_cast<int32_t*>(l.ptr),3},n,n,false,{},1.f,ls); });
+    reject([&]{ launch_varlen(q,q,q,o,c,c,n,n,false,{},1.f,z); });
+    reject([&]{ launch_varlen(q,nil,q,o,c,c,n,n); });
+    reject([&]{ (void)kv_view<T>{nullptr,1,1,d}; });
+}
 } // namespace
 
 int main() try {
@@ -246,6 +292,8 @@ int main() try {
     long_attention<half>(st);
     invalid<bf16>();
     invalid<half>();
+    windows<bf16>(st);
+    windows<half>(st);
     HK_CHECK(hipStreamDestroy(st));
     std::cout<<"PASS ops="<<passed<<" rejected="<<rejected<<"\n";
     return 0;

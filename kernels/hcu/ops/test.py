@@ -6,7 +6,7 @@ import math
 
 import torch
 import torch.nn.functional as F
-from tk_ops import dispatch_attention as attention
+from tk_ops import dispatch_attention as attention, dispatch_attention_varlen as varlen
 from tk_ops import dispatch_layernorm as layer, dispatch_rmsnorm as rms
 from tk_ops import dispatch_rotary as rope, dispatch_softmax as softmax
 
@@ -267,6 +267,58 @@ def concurrent_attention():
     print("PASS attention 4 threads, 8 streams, 2 devices, 10 iterations")
 
 
+def windows(dtype, cross):
+    n, h, d = 64, 6, 64
+    q = torch.zeros((1, n, h, d), device="cuda", dtype=dtype)
+    k = torch.zeros((1, n, 2, d), device=q.device, dtype=dtype)
+    v = torch.arange(n, device=q.device, dtype=dtype).view(1, n, 1, 1).expand_as(k).contiguous()
+    y, z = Guard(q.shape, dtype, 17), Guard((1, h, n), torch.float32, 17)
+    limit = 2**31 - 1
+    for off, left, right, first, last in [
+            (600_000_000, 600_000_000, 0, True, False),
+            (-600_000_000, 0, 600_000_000, False, True),
+            (0, limit, limit, False, False)]:
+        attention(q, k, v, y.value, causal_offset=off, window_left=left, window_right=right, lse=z.value)
+        idx = torch.arange(n, device=q.device)
+        lo, hi = (idx if first else 0), (idx if last else n - 1)
+        y.check(torch.as_tensor((lo + hi) / 2, device=q.device).view(1, -1, 1, 1).expand_as(q))
+        z.check(torch.as_tensor(hi - lo + 1, device=q.device).float().log().expand_as(z.value))
+
+    q, k, v = q[0], k[0], v[0]
+    cq = torch.tensor([0, 0, 17, n], dtype=torch.int32, device=q.device)
+    ck = torch.tensor([0, 5, 5, n], dtype=torch.int32, device=q.device)
+    args = dict(q=q, k=k, v=v, out=y.value[0], cu_seqlens_q=cq, cu_seqlens_k=ck,
+                max_seqlen_q=47, max_seqlen_k=59, lse=z.value[0])
+    varlen(**args, window_left=0, window_right=0)
+    y.check(torch.cat([torch.zeros_like(q[:17]), v[17:].repeat_interleave(3, dim=1)])[None], exact=True)
+    z.check(torch.cat([torch.full_like(z.value[..., :17], -math.inf), torch.zeros_like(z.value[..., 17:])], -1))
+    nil = torch.empty((0, 2, d), device=q.device, dtype=dtype)
+    varlen(q, nil, nil, y.value[0], cq, torch.zeros_like(ck), 47, 0, lse=z.value[0])
+    y.check(torch.zeros_like(y.value), exact=True)
+    z.check(torch.full_like(z.value, -math.inf))
+    bad = [dict(cu_seqlens_q=x) for x in (cq.long(), cq[None], cq.cpu(), cq.repeat(2)[::2],
+                                         torch._neg_view(cq), cq[:1], cq[:3], y.value.flatten()[1:9].view(torch.int32))]
+    bad += [dict(cu_seqlens_k=z.value.view(torch.int32).flatten()[:4]), dict(max_seqlen_q=0),
+            dict(max_seqlen_k=-1), dict(lse=z.value), dict(scale=math.inf), dict(k=k[:1]),
+            dict(k=nil, v=nil.float()), dict(out=q), dict(v=v.transpose(1, 2))]
+    bad += [{name: True} for name in ("max_seqlen_q", "max_seqlen_k", "window_left", "window_right")]
+    if cross:
+        bad += [dict(cu_seqlens_k=ck.to("cuda:1")), dict(k=nil.to("cuda:1"), v=nil)]
+    for overrides in bad:
+        try:
+            varlen(**(args | overrides))
+        except (TypeError, ValueError, RuntimeError):
+            continue
+        raise AssertionError(tuple(overrides))
+    for name in ("causal_offset", "window_left", "window_right"):
+        try:
+            attention(q[None], k[None], v[None], y.value, **{name: False})
+        except TypeError:
+            continue
+        raise AssertionError(name)
+    print("PASS window and packed attention", dtype, "rejected", len(bad) + 3)
+
+
 def reject_attention(dtype, cross):
     q = sample((1, 17, 4, 32), dtype, 24)
     k = sample((1, 33, 2, 32), dtype, 24)
@@ -381,6 +433,7 @@ if __name__ == "__main__":
     torch.cuda.set_device(0)
     multi = torch.cuda.device_count() >= 2
     for dt in (torch.float16, torch.bfloat16):
+        windows(dt, multi)
         print("PASS long attention", dt, long_attention(dt))
         repeat(dt)
         print("PASS attention", dt, sum(attentions(dt, p) for p in (24, 17)),

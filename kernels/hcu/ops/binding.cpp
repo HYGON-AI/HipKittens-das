@@ -11,6 +11,13 @@ namespace py = pybind11;
 namespace {
 using obj = py::object;
 
+template<class I>
+I integer(const obj& x) {
+    if (!PyLong_Check(x.ptr()) || PyBool_Check(x.ptr()))
+        throw py::type_error("expected an integer, not bool");
+    return x.cast<I>();
+}
+
 template<class F>
 void dispatch(const obj& x, F submit) {
     auto torch=py::module_::import("torch");
@@ -20,12 +27,16 @@ void dispatch(const obj& x, F submit) {
     int device=x.attr("device").attr("index").cast<int>();
     kittens::py::scoped_device guard(device);
     auto invoke=[&]<class T>() {
-        auto view=[&]<class U=T>(const obj& a, bool optional=false) -> hk_ops::tensor<U> {
-            if (optional && a.is_none()) return {};
+        auto view=[&]<class U=T>(const obj& a, bool optional=false) {
+            using KV=hk_ops::attention::kv_view<T>;
+            constexpr bool prefix=std::is_same_v<U,int32_t>;
+            if constexpr (!prefix && !std::is_same_v<U,KV>)
+                if (optional && a.is_none()) return hk_ops::tensor<U>{};
             if (!py::isinstance(a,torch.attr("Tensor")) || !a.attr("is_cuda").cast<bool>() ||
                 a.attr("device").attr("index").cast<int>()!=device)
                 throw py::value_error("all tensors must be on the same GPU");
-            auto expected=std::is_same_v<U,float>?torch.attr("float32").ptr():dtype.ptr();
+            auto expected=prefix ? torch.attr("int32").ptr() :
+                          std::is_same_v<U,float> ? torch.attr("float32").ptr() : dtype.ptr();
             if (a.attr("dtype").ptr()!=expected) throw py::value_error("dtype mismatch");
             if (a.attr("layout").ptr()!=torch.attr("strided").ptr() ||
                 !a.attr("is_contiguous")().cast<bool>() || a.attr("is_neg")().cast<bool>())
@@ -34,8 +45,14 @@ void dispatch(const obj& x, F submit) {
             if (!shape.size() || shape.size()>4) throw py::value_error("expected rank 1 to 4");
             int64_t dims[4];
             for (size_t i=0; i<shape.size(); ++i) dims[i]=shape[i].cast<int64_t>();
-            auto ptr=reinterpret_cast<U*>(a.attr("data_ptr")().cast<uintptr_t>());
-            return {ptr,std::span<const int64_t>(dims,shape.size())};
+            auto ptr=a.attr("data_ptr")().cast<uintptr_t>();
+            if constexpr (prefix) {
+                if (shape.size()!=1) throw py::value_error("expected a 1D prefix");
+                return hk_ops::attention::prefix_view{reinterpret_cast<const int32_t*>(ptr),dims[0]};
+            } else if constexpr (std::is_same_v<U,KV>) {
+                if (shape.size()!=3) throw py::value_error("expected packed KV");
+                return KV{reinterpret_cast<T*>(ptr),dims[0],dims[1],dims[2]};
+            } else return hk_ops::tensor<U>{reinterpret_cast<U*>(ptr),std::span<const int64_t>(dims,shape.size())};
         };
         submit(view(x),view,kittens::py::current_stream(torch,x));
         return;
@@ -51,17 +68,38 @@ void dispatch(const obj& x, F submit) {
 PYBIND11_MODULE(tk_ops,m) {
     using py::arg;
     m.def("dispatch_attention",[](const obj& q,const obj& k,const obj& value,const obj& out,
-                                  bool causal,int64_t offset,const obj& scale,const obj& lse) {
+                                  bool causal,const obj& offset,const obj& scale,const obj& lse,
+                                  const obj& left,const obj& right) {
         std::optional<float> factor;
         if (!scale.is_none()) factor=scale.cast<float>();
+        auto off=integer<int64_t>(offset);
+        hk_ops::attention::window win{integer<int>(left),integer<int>(right)};
         dispatch(q,[&](auto a,auto v,hipStream_t st) {
-            hk_ops::attention::launch(a,v(k),v(value),v(out),causal,offset,factor,
-                                      v.template operator()<float>(lse,true),st);
-            return;
+            auto z=v.template operator()<float>(lse,true);
+            if (win.left<0 && win.right<0)
+                hk_ops::attention::launch(a,v(k),v(value),v(out),causal,off,factor,z,st);
+            else hk_ops::attention::launch(a,v(k),v(value),v(out),win,causal,off,factor,z,st);
         });
-        return;
     },arg("q"),arg("k"),arg("v"),arg("out"),arg("causal")=false,
-       arg("causal_offset")=0,arg("scale")=py::none(),arg("lse")=py::none());
+       arg("causal_offset")=0,arg("scale")=py::none(),arg("lse")=py::none(),
+       py::kw_only(),arg("window_left")=-1,arg("window_right")=-1);
+    m.def("dispatch_attention_varlen",[](const obj& q,const obj& k,const obj& value,const obj& out,
+                                         const obj& cq,const obj& ck,const obj& mq,const obj& mk,
+                                         bool causal,const obj& scale,const obj& lse,
+                                         const obj& left,const obj& right) {
+        std::optional<float> factor;
+        if (!scale.is_none()) factor=scale.cast<float>();
+        hk_ops::attention::window win{integer<int>(left),integer<int>(right)};
+        dispatch(q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
+            using KV=hk_ops::attention::kv_view<T>;
+            auto prefix=[&](const obj& x) { return v.template operator()<int32_t>(x); };
+            hk_ops::attention::launch_varlen(a,v.template operator()<KV>(k),
+                v.template operator()<KV>(value),v(out),prefix(cq),prefix(ck),
+                integer<int>(mq),integer<int>(mk),causal,win,factor,v.template operator()<float>(lse,true),st);
+        });
+    },arg("q"),arg("k"),arg("v"),arg("out"),arg("cu_seqlens_q"),arg("cu_seqlens_k"),
+       arg("max_seqlen_q"),arg("max_seqlen_k"),arg("causal")=false,arg("scale")=py::none(),
+       arg("lse")=py::none(),py::kw_only(),arg("window_left")=-1,arg("window_right")=-1);
     m.def("dispatch_rotary",[](const obj& x,const obj& cos,const obj& sin,const obj& out) {
         dispatch(x,[&](auto a,auto v,hipStream_t st) {
             hk_ops::rotary::launch(a,v(cos),v(sin),v(out),st);
