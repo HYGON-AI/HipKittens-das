@@ -273,6 +273,53 @@ void windows(hipStream_t st) {
     reject([&]{ launch_varlen(q,nil,q,o,c,c,n,n); });
     reject([&]{ (void)kv_view<T>{nullptr,1,1,d}; });
 }
+
+template<class T>
+void paged_attention(hipStream_t st) {
+    using namespace hk_ops::attention;
+    constexpr int d=128, h=4, n=3, page=16, pages=128;
+    buffer<T> a(vector<T>(2*n*h*d,quant<T>(0))), y(vector<T>(2*n*h*d,quant<T>(NAN)));
+    buffer<T> kv(vector<T>(pages*page*d,quant<T>(1)));
+    buffer<float> l(2*n*h);
+    // Shared pages and a sliced table with no padding after the last row.
+    vector<int32_t> ids(pages*2+3,-1);
+    for (int i=0; i<pages; ++i) ids[i]=ids[i+pages+3]=pages-1-i;
+    buffer<int32_t> tab(ids), len(vector<int32_t>{2048,2031}), cs(vector<int32_t>{0,n,2*n});
+    tensor<T> x{a.ptr,{2,n,h,d}}, out{y.ptr,{2,n,h,d}}, cache{kv.ptr,{pages,page,1,d}};
+    tensor<float> ls{l.ptr,{2,h,n}};
+    table_view t{tab.ptr,2,pages,pages+3};
+    lengths_view lengths{len.ptr,2};
+    for (int left : {31,-1}) {
+        launch_paged(x,cache,cache,out,t,lengths,2048,true,{left,0},std::nullopt,ls,st);
+        HK_CHECK(hipStreamSynchronize(st));
+        for (auto val : y.read()) if (expand(val)!=1) throw std::runtime_error("paged output");
+        auto z=l.read();
+        for (int i=0; i<2*h*n; ++i) {
+            int count=left<0 ? (i<h*n ? 2048 : 2031)-n+i%n+1 : left+1;
+            if (!(std::abs(z[i]-std::log(float(count)))<3e-4f)) throw std::runtime_error("paged LSE");
+        }
+        ++passed;
+    }
+    tensor<T> q{a.ptr,{2*n,h,d}}, o{y.ptr,{2*n,h,d}};
+    cache_view<T> empty{nullptr,0,1,d};
+    launch_paged_varlen(q,empty,empty,o,{cs.ptr,3},{nullptr,2,0,0},lengths,n,0,
+                        false,{},std::nullopt,{l.ptr,{h,2*n}},st);
+    HK_CHECK(hipStreamSynchronize(st));
+    for (auto val : y.read()) if (expand(val)!=0) throw std::runtime_error("empty cache output");
+    for (auto val : l.read()) if (val!=-INFINITY) throw std::runtime_error("empty cache LSE");
+    ++passed;
+    auto reject=[&](table_view bad, lengths_view sizes, tensor<float> z) {
+        try { launch_paged(x,cache,cache,out,bad,sizes,2048,false,{},1.f,z,st); }
+        catch (const std::invalid_argument&) { ++rejected; return; }
+        throw std::runtime_error("accepted invalid paged attention");
+    };
+    reject({tab.ptr,2,pages-1,pages},lengths,ls);
+    reject({tab.ptr,2,pages,pages-1},lengths,ls);
+    reject({tab.ptr,2,pages,INT64_MAX},lengths,ls);
+    reject(t,{len.ptr,1},ls);
+    reject(t,{reinterpret_cast<int32_t*>(y.ptr),2},ls);
+    reject(t,lengths,{l.ptr,{h,2*n}});
+}
 } // namespace
 
 int main() try {
@@ -294,6 +341,8 @@ int main() try {
     invalid<half>();
     windows<bf16>(st);
     windows<half>(st);
+    paged_attention<bf16>(st);
+    paged_attention<half>(st);
     HK_CHECK(hipStreamDestroy(st));
     std::cout<<"PASS ops="<<passed<<" rejected="<<rejected<<"\n";
     return 0;

@@ -181,6 +181,23 @@ tk_ops.dispatch_attention_varlen(q[0], k[0], v[0], out[0], cq, ck, 16, 33,
                                  causal=True, window_left=15, lse=lse[0])
 ```
 
+### 分页 KV 缓存
+
+两种架构均可从只读页池计算注意力。页池和页表由调用方管理，允许请求共享前缀页。按每个请求的实际长度右下对齐，沿用上面的精度、窗口和空行语义。
+
+```python
+tk_ops.dispatch_attention_paged(q, k_cache, v_cache, out, block_table, seqlens_k,
+                                max_seqlen_k, causal=True, lse=lse)
+tk_ops.dispatch_attention_paged_varlen(q_flat, k_cache, v_cache, out_flat, cu_seqlens_q,
+                                       block_table, seqlens_k, max_seqlen_q, max_seqlen_k,
+                                       causal=True, window_left=511)
+```
+
+- 两个入口的可选参数均为 `causal=False, scale=None, lse=None, *, window_left=-1, window_right=-1`。稠密 Q/O 为 `[B,Nq,H,D]`，LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`。打包 Q/O 为 `[Tq,H,D]`，LSE 为 `[H,Tq]`，查询前缀沿用变长契约。查询总数、查询及键长度上界均不超过 `2^28`。
+- K/V 同形连续 `[num_blocks,P,Hkv,D]`，也可直接传连续 `[num_tokens,Hkv,D]`（P=1）。页表是同卡 int32 `[B,cols]`，允许行跨距 ≥ cols 的列连续切片。连续同卡 int32 `seqlens_k[B]` 给出每行有效键数，须在 `[0,max_seqlen_k]` 内。要求 `cols ≥ ceil(max_seqlen_k/P)`，有效页号从 0 开始且小于 num_blocks，未用槽可填 -1。上界为 0 时允许空页池和零列表。
+- C++ 在 [paged.cuh](kernels/hcu/attn/paged.cuh) 提供 `hk_ops::attention::launch_paged` 和 `launch_paged_varlen`。必选参数顺序同上，可选尾参为 `causal, win, scale, lse, stream`。K/V 传张量或 `cache_view<T>`，页表传 `table_view{ptr,B,cols,pitch}`（元素单位），长度传 `lengths_view{ptr,B}`。
+- 对短稠密查询（Nq ≤ 4），按有效跨度、并行度和容量选择 Split-KV，按固定分片顺序归并 FP32 输出和 LSE。独立事件池每卡最多缓存 4 个 4 MiB 槽，争用时可临时异步分配。图捕获期间自动走单核，舍入可与分片路径不同。
+
 ## Wave64 寄存器与共享向量
 
 从 [kittens.cuh](include/kittens.cuh) 包含 [寄存器向量](include/hcu/types/register/rv.cuh) 和 [共享向量](include/hcu/types/shared/sv.cuh)。支持 BF16、FP16、FP32，长度为 16 的正倍数。同一 wave 的 64 个 lane 须共同参与布局转换和归约。共享向量的生产者和消费者之间由调用方同步。

@@ -7,6 +7,7 @@ import math
 import torch
 import torch.nn.functional as F
 from tk_ops import dispatch_attention as attention, dispatch_attention_varlen as varlen
+from tk_ops import dispatch_attention_paged as paged, dispatch_attention_paged_varlen as packed_pages
 from tk_ops import dispatch_layernorm as layer, dispatch_rmsnorm as rms
 from tk_ops import dispatch_rotary as rope, dispatch_softmax as softmax
 
@@ -355,6 +356,72 @@ def reject_attention(dtype, cross):
     return len(tests)
 
 
+def paged_attention(dtype, cross):
+    def ints(a):
+        return torch.tensor(a, device="cuda", dtype=torch.int32)
+
+    b, n, h, d = 2, 3, 4, 128
+    q = sample((b, n, h, d), dtype, 24)
+    cache = sample((129, 16, 1, d), dtype, 24)
+    table = ints([list(range(128)) + [-1, -1], [0] + list(range(128, 2, -1)) + [-1, -1, -1]])[:, :128]
+    lengths = ints([2048, 2031])
+    lse = torch.empty((b, h, n), device="cuda")
+    out = Guard(q.shape, dtype, 24)
+    for left in (31, -1):
+        paged(q, cache, cache, out.value, table, lengths, 2048, True, lse=lse, window_left=left)
+        gold = out.value.clone()
+        saved = lse.clone()
+        for _ in range(10):
+            out.value.fill_(math.nan)
+            lse.fill_(math.nan)
+            paged(q, cache, cache, out.value, table, lengths, 2048, True,
+                  lse=lse.unsqueeze(2), window_left=left)
+            out.check(gold, exact=True)
+            assert torch.equal(saved.view(torch.int32), lse.view(torch.int32))
+        for i, count in enumerate((2048, 2031)):
+            rows = cache[table[i, :(count+15)//16].long()].flatten(0, 1)[:count, 0].float()
+            score = q[i].float().transpose(0, 1) @ rows.T / math.sqrt(d)
+            delta = torch.arange(count, device="cuda") - torch.arange(n, device="cuda")[:, None] - count + n
+            score.masked_fill_((delta > 0) | ((left >= 0) & (delta < -left)), -math.inf)
+            ref = (score.softmax(-1) @ rows).transpose(0, 1)
+            assert (out.value[i].float()-ref).norm() < (0.009 if dtype == torch.bfloat16 else 0.002)*ref.norm()
+            torch.testing.assert_close(lse[i], score.logsumexp(-1), atol=3e-4, rtol=0)
+
+    tokens = sample((6, 1, d), dtype, 17)
+    x = sample((6, h, d), dtype, 17)
+    y = Guard(x.shape, dtype, 17)
+    cq = ints([0, 0, 3, 6])
+    packed_pages(x, tokens, tokens, y.value, cq, ints([[-1], [2], [2147483647]]), ints([0, 1, 0]), 3, 1)
+    gold = torch.zeros_like(x)
+    gold[:3] = tokens[2]
+    y.check(gold, exact=True)
+    paged(q, tokens[:0], tokens[:0], out.value, table[:, :0], ints([0, 0]), 0, lse=lse)
+    assert (out.value == 0).all() and lse.isneginf().all()
+
+    def reject(args, kw, error=ValueError):
+        try:
+            paged(*args, **kw)
+        except error:
+            assert (out.value == 0).all() and lse.isneginf().all()
+            return
+        raise AssertionError("invalid page metadata accepted")
+
+    base = [q, cache, cache, out.value, table, lengths, 2048]
+    for i, bad in [(4, table.long()), (4, table[:, ::2]), (4, table[:1].expand_as(table)),
+                   (4, table[:, :-1]), (4, table._neg_view()), (5, lengths.long()),
+                   (5, lengths[:1]), (5, lengths._neg_view()), (6, -1), (1, tokens)]:
+        args = base.copy()
+        args[i] = bad
+        reject(args, {})
+    reject(base, {"lse": lse.view(h, -1)})
+    reject(base[:-1] + [True], {}, TypeError)
+    for name in ("window_left", "window_right"):
+        reject(base, {name: True}, TypeError)
+    if cross:
+        reject(base[:5] + [lengths.to("cuda:1"), 2048], {})
+    print("PASS paged", dtype, "repeat=10")
+
+
 def repeat(dtype):
     # Independently offset the outputs to exercise dispatch on mixed alignment.
     x = sample((1, 3, 17, 2048), dtype, 24)
@@ -434,6 +501,7 @@ if __name__ == "__main__":
     multi = torch.cuda.device_count() >= 2
     for dt in (torch.float16, torch.bfloat16):
         windows(dt, multi)
+        paged_attention(dt, multi)
         print("PASS long attention", dt, long_attention(dt))
         repeat(dt)
         print("PASS attention", dt, sum(attentions(dt, p) for p in (24, 17)),

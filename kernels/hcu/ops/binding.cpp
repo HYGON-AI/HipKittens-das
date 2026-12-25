@@ -29,24 +29,38 @@ void dispatch(const obj& x, F submit) {
     auto invoke=[&]<class T>() {
         auto view=[&]<class U=T>(const obj& a, bool optional=false) {
             using KV=hk_ops::attention::kv_view<T>;
+            using Cache=hk_ops::attention::cache_view<T>;
+            using Table=hk_ops::attention::table_view;
+            constexpr bool table=std::is_same_v<U,Table>;
             constexpr bool prefix=std::is_same_v<U,int32_t>;
-            if constexpr (!prefix && !std::is_same_v<U,KV>)
+            if constexpr (!prefix && !table && !std::is_same_v<U,Cache> && !std::is_same_v<U,KV>)
                 if (optional && a.is_none()) return hk_ops::tensor<U>{};
             if (!py::isinstance(a,torch.attr("Tensor")) || !a.attr("is_cuda").cast<bool>() ||
                 a.attr("device").attr("index").cast<int>()!=device)
                 throw py::value_error("all tensors must be on the same GPU");
-            auto expected=prefix ? torch.attr("int32").ptr() :
+            auto expected=(prefix || table) ? torch.attr("int32").ptr() :
                           std::is_same_v<U,float> ? torch.attr("float32").ptr() : dtype.ptr();
             if (a.attr("dtype").ptr()!=expected) throw py::value_error("dtype mismatch");
             if (a.attr("layout").ptr()!=torch.attr("strided").ptr() ||
-                !a.attr("is_contiguous")().cast<bool>() || a.attr("is_neg")().cast<bool>())
+                (!table && !a.attr("is_contiguous")().cast<bool>()) || a.attr("is_neg")().cast<bool>())
                 throw py::value_error("expected a contiguous dense tensor without a negative view bit");
             py::tuple shape=a.attr("shape");
             if (!shape.size() || shape.size()>4) throw py::value_error("expected rank 1 to 4");
             int64_t dims[4];
             for (size_t i=0; i<shape.size(); ++i) dims[i]=shape[i].cast<int64_t>();
             auto ptr=a.attr("data_ptr")().cast<uintptr_t>();
-            if constexpr (prefix) {
+            if constexpr (table) {
+                if (shape.size()!=2) throw py::value_error("expected page table [B,cols]");
+                auto pitch=a.attr("stride")(0).cast<int64_t>();
+                if ((dims[1]>1 && a.attr("stride")(1).cast<int64_t>()!=1) ||
+                    (dims[1] && pitch<dims[1])) throw py::value_error("invalid page table strides");
+                return Table{reinterpret_cast<const int32_t*>(ptr),dims[0],dims[1],pitch};
+            } else if constexpr (std::is_same_v<U,Cache>) {
+                auto data=reinterpret_cast<T*>(ptr);
+                if (shape.size()==3) return Cache{data,dims[0],dims[1],dims[2]};
+                if (shape.size()!=4) throw py::value_error("expected rank 3 or 4 cache");
+                return Cache{data,dims[0],dims[1],dims[2],dims[3]};
+            } else if constexpr (prefix) {
                 if (shape.size()!=1) throw py::value_error("expected a 1D prefix");
                 return hk_ops::attention::prefix_view{reinterpret_cast<const int32_t*>(ptr),dims[0]};
             } else if constexpr (std::is_same_v<U,KV>) {
@@ -132,5 +146,41 @@ PYBIND11_MODULE(tk_ops,m) {
         return;
     },arg("x"),arg("weight"),arg("bias"),arg("out"),arg("eps")=1e-5f,
        arg("residual")=py::none(),arg("out_resid")=py::none());
+    m.def("dispatch_attention_paged",[](const obj& q,const obj& k,const obj& value,const obj& out,
+            const obj& table,const obj& lengths,const obj& mk,
+            bool causal,const obj& scale,const obj& lse,const obj& left,const obj& right) {
+        using namespace hk_ops::attention;
+        std::optional<float> factor;
+        if (!scale.is_none()) factor=scale.cast<float>();
+        window win{integer<int>(left),integer<int>(right)};
+        dispatch(q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
+            auto cache=[&](const obj& x) { return v.template operator()<cache_view<T>>(x); };
+            auto ints=[&](const obj& x) { return v.template operator()<int32_t>(x); };
+            launch_paged(a,cache(k),cache(value),v(out),
+                v.template operator()<table_view>(table),ints(lengths),integer<int>(mk),
+                causal,win,factor,v.template operator()<float>(lse,true),st);
+        });
+    },arg("q"),arg("k_cache"),arg("v_cache"),arg("out"),
+       arg("block_table"),arg("seqlens_k"),arg("max_seqlen_k"),
+       arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
+       arg("window_left")=-1,arg("window_right")=-1);
+    m.def("dispatch_attention_paged_varlen",[](const obj& q,const obj& k,const obj& value,const obj& out,
+            const obj& cq,const obj& table,const obj& lengths,const obj& mq,const obj& mk,
+            bool causal,const obj& scale,const obj& lse,const obj& left,const obj& right) {
+        using namespace hk_ops::attention;
+        std::optional<float> factor;
+        if (!scale.is_none()) factor=scale.cast<float>();
+        window win{integer<int>(left),integer<int>(right)};
+        dispatch(q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
+            auto cache=[&](const obj& x) { return v.template operator()<cache_view<T>>(x); };
+            auto ints=[&](const obj& x) { return v.template operator()<int32_t>(x); };
+            launch_paged_varlen(a,cache(k),cache(value),v(out),ints(cq),
+                v.template operator()<table_view>(table),ints(lengths),integer<int>(mq),integer<int>(mk),
+                causal,win,factor,v.template operator()<float>(lse,true),st);
+        });
+    },arg("q"),arg("k_cache"),arg("v_cache"),arg("out"),arg("cu_seqlens_q"),
+       arg("block_table"),arg("seqlens_k"),arg("max_seqlen_q"),arg("max_seqlen_k"),
+       arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
+       arg("window_left")=-1,arg("window_right")=-1);
     return;
 }

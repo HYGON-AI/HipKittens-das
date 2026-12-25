@@ -676,3 +676,5 @@ inline void launch_varlen(tensor<T> q, std::type_identity_t<kv_view<T>> k,
     return;
 }
 } // namespace hk_ops::attention
+
+#include "paged.cuh"
