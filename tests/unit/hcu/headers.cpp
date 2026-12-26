@@ -7,6 +7,23 @@
 #include "kernels/hcu/layernorm/kernel.cuh"
 #include "kernels/hcu/attn/kernel.cuh"
 #include "kernels/hcu/attn/decode.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_FP8_ATTN)
+#include "kernels/hcu/attn/fp8.cuh"
+#endif
+#ifdef KITTENS_GFX938
+namespace hk_ops::attention {
+static_assert(requires(fp8_view x, prefix_view p, table_view t, fp8_scales s) {
+    launch_fp8(x,x,x,x,s);
+    launch_varlen_fp8(x,x,x,x,p,p,16,32,s);
+    launch_paged_fp8(x,x,x,x,t,p,32,s);
+    launch_paged_varlen_fp8(x,x,x,x,p,t,p,16,32,s);
+});
+static_assert(!std::is_constructible_v<fp8_view,float*,std::initializer_list<int64_t>>);
+#ifdef BAD_FP8_ATTN_TYPE
+fp8_view invalid_input{static_cast<int*>(nullptr),{1,2,64}};
+#endif
+} // namespace hk_ops::attention
+#endif
 #ifdef FP16_FIRST
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"

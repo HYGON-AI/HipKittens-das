@@ -370,6 +370,10 @@ void decode_attention(hipStream_t st) {
         throw std::runtime_error("accepted undersized decode table");
     }
 }
+
+#ifdef KITTENS_GFX938
+void ocp_attention(hipStream_t st);
+#endif
 } // namespace
 
 int main() try {
@@ -395,6 +399,9 @@ int main() try {
     paged_attention<half>(st);
     decode_attention<bf16>(st);
     decode_attention<half>(st);
+#ifdef KITTENS_GFX938
+    ocp_attention(st);
+#endif
     HK_CHECK(hipStreamDestroy(st));
     std::cout<<"PASS ops="<<passed<<" rejected="<<rejected<<"\n";
     return 0;
@@ -402,3 +409,60 @@ int main() try {
     std::cerr<<e.what()<<"\n";
     return 1;
 }
+
+#ifdef KITTENS_GFX938
+#include "kernels/hcu/attn/fp8.cuh"
+#endif
+
+namespace {
+#ifdef KITTENS_GFX938
+void ocp_attention(hipStream_t st) {
+    using namespace hk_ops::attention;
+    using A=kittens::fp8e4m3;
+    using E=kittens::fp8e5m2;
+    constexpr int b=2, m=4, h=4, d=64, n=1024;
+    buffer<A> q(vector<A>(b*m*h*d,A{})), v(vector<A>(b*n*d,A{0x38}));
+    buffer<E> k(vector<E>(b*n*d,E{}));
+    buffer<float> one(vector<float>{1}), logs(b*m*h);
+    buffer<int> cq(vector<int>{0,m,b*m}), ck(vector<int>{0,n,b*n}), lengths(vector<int>{n,n/2});
+    vector<int> ids(b*n/16);
+    for (size_t i=0;i<ids.size();i++) ids[i]=int(i);
+    buffer<int> pages(ids);
+    buffer<bf16> o(b*m*h*d);
+    descale_view unit{one.ptr,1};
+    fp8_scales s{unit,unit,unit};
+    fp8_view x{q.ptr,{b,m,h,d}}, y{o.ptr,{b,m,h,d}}, k4{k.ptr,{b,n,1,d}}, v4{v.ptr,{b,n,1,d}};
+    fp8_view z{q.ptr,{b*m,h,d}}, t{o.ptr,{b*m,h,d}};
+    fp8_view kp{k.ptr,{b*n/16,16,1,d}}, vp{v.ptr,{b*n/16,16,1,d}};
+    table_view table{pages.ptr,b,n/16,n/16};
+    tensor<float> dense{logs.ptr,{b,h,m}}, packed{logs.ptr,{h,b*m}};
+    auto verify=[&](bool paged,bool var) {
+        HK_CHECK(hipStreamSynchronize(st));
+        for (auto f:o.read()) if (expand(f)!=1.f) throw std::runtime_error("FP8 output");
+        auto a=logs.read();
+        for (int i=0;i<b*h*m;i++) {
+            int batch=var ? (i/m)%b : i/(h*m);
+            float ref=std::log(float(paged && batch ? n/2 : n));
+            if (!(std::abs(a[i]-ref)<3e-4f)) throw std::runtime_error("FP8 LSE");
+        }
+        ++passed;
+        return;
+    };
+    launch_fp8(x,k4,v4,y,s,false,0,{},std::nullopt,dense,st);
+    verify(false,false);
+    launch_varlen_fp8(z,{k.ptr,{b*n,1,d}},{v.ptr,{b*n,1,d}},t,{cq.ptr,3},{ck.ptr,3},
+                      m,n,s,false,{},std::nullopt,packed,st);
+    verify(false,true);
+    launch_paged_fp8(x,kp,vp,y,table,{lengths.ptr,b},n,s,false,{},std::nullopt,dense,st);
+    verify(true,false);
+    launch_paged_varlen_fp8(z,kp,vp,t,{cq.ptr,3},table,{lengths.ptr,b},m,n,s,false,{},std::nullopt,packed,st);
+    verify(true,true);
+    for (descale_view bad : {descale_view{},descale_view{one.ptr,3},descale_view{logs.ptr,1}}) {
+        try { launch_fp8(x,k4,v4,y,{bad,unit,unit},false,0,{},std::nullopt,dense,st); }
+        catch (const std::invalid_argument&) { ++rejected; continue; }
+        throw std::runtime_error("accepted invalid FP8 descale");
+    }
+    return;
+}
+#endif
+} // namespace

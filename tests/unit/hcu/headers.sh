@@ -17,7 +17,12 @@ for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel 
     echo "PASS independent $header"
 done
 types=(bf16fp32 fp16fp32)
-if [[ $arch == gfx938 ]]; then types+=(fp8fp32); fi
+if [[ $arch == gfx938 ]]; then
+    types+=(fp8fp32)
+    echo '#include "kernels/hcu/attn/fp8.cuh"' > "$out/one.cpp"
+    "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
+    echo "PASS independent attn/fp8"
+fi
 for dtype in "${types[@]}"; do
     echo "#include \"kernels/hcu/gemm/$dtype/kernel.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
@@ -37,15 +42,17 @@ tags=(BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
       BAD_LOAD_COORD BAD_STORE_COORD BAD_GROUP_COORD BAD_ST_SHAPE)
 if [[ $arch == gfx936 ]]; then tags+=(BAD_MASK_NATIVE BAD_NATIVE_STORE BAD_NATIVE_MMA BAD_NATIVE_INPUT); fi
 if [[ $arch == gfx938 ]]; then
-    tags+=(BAD_FP8_ROW BAD_FP8_COL BAD_FP8_SWAP BAD_FP8_SLICE BAD_FP8_K BAD_FP8_BF BAD_FP8_HF)
+    tags+=(BAD_FP8_ATTN_TYPE BAD_FP8_ROW BAD_FP8_COL BAD_FP8_SWAP BAD_FP8_SLICE BAD_FP8_K BAD_FP8_BF BAD_FP8_HF)
 else
-    tags+=(BAD_FP8_TARGET BAD_FP8_HEADER BAD_FP8_GEMM)
+    tags+=(BAD_FP8_ATTN BAD_FP8_TARGET BAD_FP8_HEADER BAD_FP8_GEMM)
 fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
         echo "unexpected success $tag"; exit 1
     fi
     case "$tag" in
+        BAD_FP8_ATTN) expected="OCP FP8 attention requires KITTENS_GFX938" ;;
+        BAD_FP8_ATTN_TYPE) expected="no matching constructor" ;;
         BAD_FP8_GEMM) expected="Scaled FP8 GEMM requires KITTENS_GFX938" ;;
         BAD_FP8_HEADER) expected="OCP FP8 requires KITTENS_GFX938" ;;
         BAD_FP8_TARGET) expected="no type named 'fp8e4m3'" ;;

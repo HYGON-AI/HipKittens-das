@@ -24,6 +24,9 @@ I integer(const obj& x) {
 struct Handles {
     py::module_ torch=py::module_::import("torch");
     obj tensor=torch.attr("Tensor"), bf=torch.attr("bfloat16"), fp=torch.attr("float16");
+#ifdef KITTENS_GFX938
+    obj e4=torch.attr("float8_e4m3fn"), e5=torch.attr("float8_e5m2");
+#endif
     obj f32=torch.attr("float32"), i32=torch.attr("int32"), strided=torch.attr("strided");
 };
 using Cache=std::optional<Handles>;
@@ -97,6 +100,8 @@ void dispatch(const py::capsule& owner, const obj& x, F submit) {
     guard.restore();
     return;
 }
+
+void register_fp8(py::module_& m,const py::capsule& owner);
 } // namespace
 
 PYBIND11_MODULE(tk_ops,m) {
@@ -204,5 +209,173 @@ PYBIND11_MODULE(tk_ops,m) {
        arg("block_table"),arg("seqlens_k"),arg("max_seqlen_q"),arg("max_seqlen_k"),
        arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
        arg("window_left")=-1,arg("window_right")=-1);
+    register_fp8(m,owner);
     return;
 }
+
+#ifdef KITTENS_GFX938
+#include "kernels/hcu/attn/fp8.cuh"
+#endif
+
+namespace {
+#ifdef KITTENS_GFX938
+struct Fp8Call {
+    const Handles& types;
+    int device;
+
+    struct View {
+        uintptr_t ptr;
+        int64_t dims[4];
+        size_t rank;
+        PyObject* dtype;
+    };
+
+    View read(const obj& x,PyObject* expected=nullptr,bool table=false) const {
+        if (!py::isinstance(x,types.tensor) || !x.attr("is_cuda").cast<bool>() ||
+            x.attr("device").attr("index").cast<int>()!=device ||
+            x.attr("layout").ptr()!=types.strided.ptr() || x.attr("is_neg")().cast<bool>() ||
+            (!table && !x.attr("is_contiguous")().cast<bool>()))
+            throw py::value_error("invalid device, layout or strides");
+        View v{};
+        v.dtype=x.attr("dtype").ptr();
+        if (expected && v.dtype!=expected) throw py::value_error("unexpected tensor dtype");
+        py::tuple shape=x.attr("shape");
+        v.rank=shape.size();
+        if (!v.rank || v.rank>4) throw py::value_error("invalid tensor rank");
+        for (size_t i=0;i<v.rank;i++) {
+            v.dims[i]=shape[i].cast<int64_t>();
+            if (x.attr("stride")(i).cast<int64_t>()<0) throw py::value_error("negative stride");
+        }
+        v.ptr=x.attr("data_ptr")().cast<uintptr_t>();
+        return v;
+    }
+
+    hk_ops::attention::fp8_view view(const obj& x) const {
+        auto v=read(x);
+        std::span<const int64_t> shape(v.dims,v.rank);
+        if (v.dtype==types.e4.ptr()) return {reinterpret_cast<kittens::fp8e4m3*>(v.ptr),shape};
+        if (v.dtype==types.e5.ptr()) return {reinterpret_cast<kittens::bf8*>(v.ptr),shape};
+        if (v.dtype==types.bf.ptr()) return {reinterpret_cast<kittens::bf16*>(v.ptr),shape};
+        if (v.dtype==types.fp.ptr()) return {reinterpret_cast<kittens::half*>(v.ptr),shape};
+        throw py::value_error("expected OCP FP8, BF16 or FP16");
+    }
+
+    hk_ops::attention::descale_view scale(const obj& x) const {
+        if (x.is_none()) return {};
+        auto v=read(x,types.f32.ptr());
+        if (v.rank!=1 || !v.dims[0]) throw py::value_error("expected nonempty scale vector");
+        return {reinterpret_cast<const float*>(v.ptr),v.dims[0]};
+    }
+
+    hk_ops::attention::prefix_view prefix(const obj& x) const {
+        auto v=read(x,types.i32.ptr());
+        if (v.rank!=1) throw py::value_error("expected int32 vector");
+        return {reinterpret_cast<const int32_t*>(v.ptr),v.dims[0]};
+    }
+
+    hk_ops::attention::table_view table(const obj& x) const {
+        auto v=read(x,types.i32.ptr(),true);
+        if (v.rank!=2 || (v.dims[1]>1 && x.attr("stride")(1).cast<int64_t>()!=1))
+            throw py::value_error("invalid page table");
+        return {reinterpret_cast<const int32_t*>(v.ptr),v.dims[0],v.dims[1],x.attr("stride")(0).cast<int64_t>()};
+    }
+
+    hk_ops::tensor<float> logs(const obj& x) const {
+        if (x.is_none()) return {};
+        auto v=read(x,types.f32.ptr());
+        return {reinterpret_cast<float*>(v.ptr),std::span<const int64_t>(v.dims,v.rank)};
+    }
+};
+
+template<class F>
+void dispatch_fp8(const py::capsule& owner,const obj& q,const obj& k,const obj& v,const obj& out,
+                  const obj& sq,const obj& sk,const obj& sv,const obj& so,const obj& scale,
+                  const obj& lse,const obj& left,const obj& right,F run) {
+    using namespace hk_ops::attention;
+    const auto& types=handles(owner);
+    if (!py::isinstance(q,types.tensor) || !q.attr("is_cuda").cast<bool>())
+        throw py::value_error("expected GPU queries");
+    int device=q.attr("device").attr("index").cast<int>();
+    kittens::py::scoped_device guard(device);
+    Fp8Call x{types,device};
+    fp8_scales scales{x.scale(sq),x.scale(sk),x.scale(sv),x.scale(so)};
+    window win{integer<int>(left),integer<int>(right)};
+    std::optional<float> factor;
+    if (!scale.is_none()) factor=scale.cast<float>();
+    run(x,x.view(q),x.view(k),x.view(v),x.view(out),scales,win,factor,x.logs(lse),
+        kittens::py::current_stream(types.torch,q));
+    guard.restore();
+    return;
+}
+#endif
+
+void register_fp8(py::module_& m,[[maybe_unused]] const py::capsule& owner) {
+    using py::arg;
+#ifdef KITTENS_GFX938
+    m.def("dispatch_attention_fp8",[owner](const obj& q,const obj& k,const obj& v,const obj& out,
+            bool causal,const obj& offset,const obj& scale,const obj& lse,
+            const obj& sq,const obj& sk,const obj& sv,const obj& so,const obj& left,const obj& right) {
+        dispatch_fp8(owner,q,k,v,out,sq,sk,sv,so,scale,lse,left,right,
+            [&](const Fp8Call&,auto a,auto b,auto c,auto y,auto scales,auto win,auto factor,auto z,auto st) {
+                hk_ops::attention::launch_fp8(a,b,c,y,
+                    scales,causal,integer<int64_t>(offset),win,factor,z,st);
+                return;
+            });
+        return;
+    },arg("q"),arg("k"),arg("v"),arg("out"),
+       arg("causal")=false,arg("causal_offset")=0,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
+       arg("q_scale")=py::none(),arg("k_scale"),arg("v_scale"),arg("out_scale")=py::none(),
+       arg("window_left")=-1,arg("window_right")=-1);
+    m.def("dispatch_attention_varlen_fp8",[owner](const obj& q,const obj& k,const obj& v,const obj& out,
+            const obj& cq,const obj& ck,const obj& mq,const obj& mk,
+            bool causal,const obj& scale,const obj& lse,
+            const obj& sq,const obj& sk,const obj& sv,const obj& so,const obj& left,const obj& right) {
+        dispatch_fp8(owner,q,k,v,out,sq,sk,sv,so,scale,lse,left,right,
+            [&](const Fp8Call& x,auto a,auto b,auto c,auto y,auto scales,auto win,auto factor,auto z,auto st) {
+                hk_ops::attention::launch_varlen_fp8(a,b,c,y,x.prefix(cq),x.prefix(ck),integer<int>(mq),integer<int>(mk),
+                    scales,causal,win,factor,z,st);
+                return;
+            });
+        return;
+    },arg("q"),arg("k"),arg("v"),arg("out"),arg("cu_seqlens_q"),arg("cu_seqlens_k"),arg("max_seqlen_q"),arg("max_seqlen_k"),
+       arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
+       arg("q_scale")=py::none(),arg("k_scale"),arg("v_scale"),arg("out_scale")=py::none(),
+       arg("window_left")=-1,arg("window_right")=-1);
+    m.def("dispatch_attention_paged_fp8",[owner](const obj& q,const obj& k,const obj& v,const obj& out,
+            const obj& table,const obj& lengths,const obj& mk,
+            bool causal,const obj& scale,const obj& lse,
+            const obj& sq,const obj& sk,const obj& sv,const obj& so,const obj& left,const obj& right) {
+        dispatch_fp8(owner,q,k,v,out,sq,sk,sv,so,scale,lse,left,right,
+            [&](const Fp8Call& x,auto a,auto b,auto c,auto y,auto scales,auto win,auto factor,auto z,auto st) {
+                hk_ops::attention::launch_paged_fp8(a,b,c,y,x.table(table),x.prefix(lengths),integer<int>(mk),
+                    scales,causal,win,factor,z,st);
+                return;
+            });
+        return;
+    },arg("q"),arg("k_cache"),arg("v_cache"),arg("out"),arg("block_table"),arg("seqlens_k"),arg("max_seqlen_k"),
+       arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
+       arg("q_scale")=py::none(),arg("k_scale"),arg("v_scale"),arg("out_scale")=py::none(),
+       arg("window_left")=-1,arg("window_right")=-1);
+    m.def("dispatch_attention_paged_varlen_fp8",[owner](const obj& q,const obj& k,const obj& v,const obj& out,
+            const obj& cq,const obj& table,const obj& lengths,const obj& mq,const obj& mk,
+            bool causal,const obj& scale,const obj& lse,
+            const obj& sq,const obj& sk,const obj& sv,const obj& so,const obj& left,const obj& right) {
+        dispatch_fp8(owner,q,k,v,out,sq,sk,sv,so,scale,lse,left,right,
+            [&](const Fp8Call& x,auto a,auto b,auto c,auto y,auto scales,auto win,auto factor,auto z,auto st) {
+                hk_ops::attention::launch_paged_varlen_fp8(a,b,c,y,x.prefix(cq),x.table(table),x.prefix(lengths),integer<int>(mq),integer<int>(mk),
+                    scales,causal,win,factor,z,st);
+                return;
+            });
+        return;
+    },arg("q"),arg("k_cache"),arg("v_cache"),arg("out"),arg("cu_seqlens_q"),arg("block_table"),arg("seqlens_k"),arg("max_seqlen_q"),arg("max_seqlen_k"),
+       arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
+       arg("q_scale")=py::none(),arg("k_scale"),arg("v_scale"),arg("out_scale")=py::none(),
+       arg("window_left")=-1,arg("window_right")=-1);
+#else
+    for (const char* name : {"dispatch_attention_fp8","dispatch_attention_varlen_fp8",
+                             "dispatch_attention_paged_fp8","dispatch_attention_paged_varlen_fp8"})
+        m.def(name,[](py::args,py::kwargs) { throw py::value_error("OCP FP8 attention requires gfx938"); });
+#endif
+    return;
+}
+} // namespace

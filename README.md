@@ -199,6 +199,19 @@ tk_ops.dispatch_attention_paged_varlen(q_flat, k_cache, v_cache, out_flat, cu_se
 - [子波前流式核](kernels/hcu/attn/decode.cuh) 覆盖短稠密查询（Nq ≤ 4）和打包单 token 解码（max_seqlen_q = 1）的小页、非对齐及长核不准入路径。对齐大页按查询长度、头比与并行度选择流式核或分页长核。
 - 短稠密查询的 D=32/64/128/256 均支持 Split-KV，按有效跨度、并行度和容量选择分片数，按固定分片顺序归并 FP32 输出和 LSE。独立事件池每卡最多缓存 4 个 4 MiB 槽，争用时可临时异步分配。图捕获期间自动走单核，舍入可与分片路径不同。
 
+### gfx938 OCP FP8 注意力
+
+[FP8 接口](kernels/hcu/attn/fp8.cuh)沿用以上四种布局、掩码和页表规则。C++ 的 `launch_fp8`、`launch_varlen_fp8`、`launch_paged_fp8`、`launch_paged_varlen_fp8` 接收连续 `fp8_view{ptr, shape}`，在形状和索引参数后传 `fp8_scales{q, k, v, out}`，各项为 `descale_view{ptr, count}`。Python 在对应的 `dispatch_attention`、`dispatch_attention_varlen`、`dispatch_attention_paged`、`dispatch_attention_paged_varlen` 名称后加 `_fp8`，以关键字指定比例。例如已有同卡的紧致 Q、K、V 和输出时可调用
+
+```python
+tk_ops.dispatch_attention_varlen_fp8(q, k, v, out, cu_q, cu_k, max_q, max_k,
+    causal=True, q_scale=sq, k_scale=sk, v_scale=sv, lse=lse)
+```
+
+- 仅支持 `gfx938`，D 为 64、128 或 256。Q、K、V 分别可用 E4M3FN 或 E5M2，拒绝 FNUZ。分页还接受 BF16/FP16 Q，此时省略 `q_scale`。每个 FP8 输入都必须乘以各自的反量化比例。
+- 各比例独立选同卡连续 FP32 向量，长度为 1 或对应头数（Q/O 为 H，K/V 为 Hkv）。比例值须有限且为正。BF16/FP16 输出省略 `out_scale`，E4M3FN 输出必须提供，FP32 合并后除以该比例并饱和舍入。稠密查询的 FP32 LSE 仅取 `[B,H,Nq]`，打包查询取 `[H,Tq]`。
+- 矩阵路径按 64 键块在线更新，分母保留 FP32，未归一化权重乘 256 后以 E4M3 参与 PV，存在量化误差。流式路径将 KV 成对解码到 FP32。短查询可复用分页工作区做确定性分片，图捕获退回单核，分片边界变化可能改变舍入和权重量化结果。
+
 ## Wave64 寄存器与共享向量
 
 从 [kittens.cuh](include/kittens.cuh) 包含 [寄存器向量](include/hcu/types/register/rv.cuh) 和 [共享向量](include/hcu/types/shared/sv.cuh)。支持 BF16、FP16、FP32，长度为 16 的正倍数。同一 wave 的 64 个 lane 须共同参与布局转换和归约。共享向量的生产者和消费者之间由调用方同步。

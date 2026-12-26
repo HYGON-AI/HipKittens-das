@@ -555,11 +555,62 @@ def streams(cross):
     return len(pending)
 
 
+
+def ocp_attention(multi):
+    import tk_ops
+    ops = [getattr(tk_ops, "dispatch_attention" + suffix + "_fp8")
+           for suffix in ("", "_varlen", "_paged", "_paged_varlen")]
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
+        for op in ops:
+            try:
+                op()
+            except ValueError as exc:
+                assert "requires gfx938" in str(exc)
+                continue
+            raise AssertionError("unsupported architecture accepted")
+        print("PASS FP8 attention target rejection")
+        return
+    fn = ops[0]
+    e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
+    unit = torch.ones(1, device="cuda")
+    q = torch.zeros(2, 4, 4, 64, device="cuda").to(e4)
+    k = torch.zeros(2, 1024, 1, 64, device="cuda").to(e5)
+    v = torch.ones_like(k.float()).to(e4)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = torch.empty(2, 4, 4, device="cuda")
+    scales = dict(q_scale=unit, k_scale=unit, v_scale=unit)
+    fn(q, k, v, out, lse=lse, **scales)
+    torch.testing.assert_close(lse, torch.full_like(lse, math.log(1024)))
+    assert (out == 1).all()
+    fp = torch.empty_like(q)
+    fn(q, k, v, fp, out_scale=unit * 0.5, **scales)
+    assert (fp.float() == 2).all()
+    bad = [dict(q_scale=None), dict(v_scale=unit.half()), dict(k_scale=unit.expand(2)),
+           dict(q_scale=unit.expand(4)), dict(lse=lse.view(4, 8)), dict(out_scale=unit),
+           dict(window_left=True), dict(causal_offset=False), dict(lse=out.view(torch.float32).flatten()[:32].view_as(lse))]
+    if multi:
+        bad.append(dict(k_scale=unit.to("cuda:1")))
+    calls = [lambda extra=extra: fn(q, k, v, out, **(scales | extra)) for extra in bad]
+    calls += [lambda: fn(q, k, v, fp, **scales),
+              lambda: fn(q.view(torch.float8_e4m3fnuz), k, v, out, **scales),
+              lambda: fn(q.view(torch.float8_e5m2fnuz), k, v, out, **scales),
+              lambda: fn(q[:, ::2], k, v, out, **scales)]
+    for call in calls:
+        try:
+            call()
+        except (TypeError, ValueError):
+            continue
+        raise AssertionError("invalid FP8 call accepted")
+    assert (out == 1).all()
+    print("PASS FP8 attention rejected", len(calls))
+
+
 if __name__ == "__main__":
     import_order()
     torch.manual_seed(17)
     torch.cuda.set_device(0)
     multi = torch.cuda.device_count() >= 2
+    ocp_attention(multi)
     for dt in (torch.float16, torch.bfloat16):
         windows(dt, multi)
         paged_attention(dt, multi)
