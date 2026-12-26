@@ -5,6 +5,15 @@
 include make/hcu.mk
 FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
+BWD := kernels/hcu/ops_bwd
+BWD_HEADERS := $(wildcard $(BWD)/*.cuh) $(addprefix kernels/hcu/,rotary/backward.cuh softmax/backward.cuh layernorm/backward.cuh ops/tensor.cuh ops/rows.cuh softmax/kernel.cuh)
+standalone: $(OUT)/ops_bwd
+python: $(OUT)/tk_ops_bwd.so
+$(OUT)/ops_bwd: $(BWD)/standalone.cpp tests/common/test.hpp $(BWD_HEADERS) $(CONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
+$(OUT)/tk_ops_bwd.so: $(BWD)/binding.cpp $(BWD_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
+-include $(OUT)/ops_bwd.d $(OUT)/tk_ops_bwd.so.d
 OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh attn/varlen.cuh attn/long.cuh attn/kernel.cuh attn/paged.cuh attn/decode.cuh attn/fp8.cuh attn/fp8_core.cuh attn/fp8_prefill.cuh attn/fp8_stream.cuh gemm/shared/workspace.cuh)
 GEMM_HEADERS := $(wildcard kernels/hcu/gemm/shared/*.cuh $(KERNEL)/*.cuh $(FP16)/*.cuh)
 EPI := kernels/hcu/gemm/epilogue
@@ -32,7 +41,7 @@ endif
 all: headers unit standalone
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
@@ -50,6 +59,8 @@ $(OUT)/tk_ops.so: $(OPS)/binding.cpp $(OPS_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 $(OUT)/tk_kernel.so: $(KERNEL)/binding.cpp $(GEMM_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
 check: all python
+	$(OUT)/ops_bwd
+	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(BWD)/test.py
 	$(OUT)/gemm_epilogue
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(EPI)/test.py
 	$(OUT)/wave

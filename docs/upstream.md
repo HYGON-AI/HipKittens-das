@@ -7,6 +7,7 @@
 
 | 上游参考 | 本工程实现 | 适配范围 |
 | --- | --- | --- |
+| 本工程四个前向算子的导数 | [反向聚合入口](../kernels/hcu/ops_bwd/kernel.cuh)、[RoPE](../kernels/hcu/rotary/backward.cuh)、[Softmax](../kernels/hcu/softmax/backward.cuh)、[归一化](../kernels/hcu/layernorm/backward.cuh) | 独立双架构训练模块，支持可选前向统计量、确定性列梯度归约与无外部工作区的图捕获 |
 | `kernels/cdna4/epilogue_fusion/gemm_base.cuh`、`epilogues/`、`ops/` | [动态分块和确定性归并](../kernels/hcu/gemm/epilogue/tile.cuh)、[累加器写回](../kernels/hcu/gemm/epilogue/apply.cuh) | 双架构 BF16/FP16，按行映射成对权重，覆盖逐元素、广播、SwiGLU、两种 RoPE 和独立三输出 QKV。新增 bias，采用 FP32 计算与最近偶数舍入 |
 | `kernels/cdna4/epilogue_fusion/aux_reduce.cuh`、`hk.py`、`tests/` | [C++ 分派](../kernels/hcu/gemm/epilogue/kernel.cuh)、[Python 聚合入口](../kernels/hcu/gemm/epilogue/binding.cpp)、[独立程序](../kernels/hcu/gemm/epilogue/standalone.cpp)、[测试](../kernels/hcu/gemm/epilogue/test.py) | 支持 inv_rms、residual_rms、residual_rms_gamma，尾列按真实宽度归约。图捕获使用调用方提供的 FP32 分块平方和缓冲。全部 15 个操作的形状和公式见 [接口说明](../README.md) |
 | `include/kittens.cuh`、`include/cdna3/includes.cuh`、`kernels/common.mk` | [入口](../include/kittens.cuh)、[构建配置](../make/hcu.mk) | 显式选择 gfx936 或 gfx938，分离纯 HIP 目标和 Python 扩展，检查宏与设备编译目标 |
@@ -31,7 +32,7 @@ gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 
 
 FP16 路径在本工程的 BF16 流水线基础上扩展，以 FP32 寄存器累加，使用最近偶数舍入写回。两种类型由同一 Python 扩展按输入类型分派，并共用有界工作区。
 
-GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。gfx938 另提供 OCP 缩放 GEMM。不含分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
+GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。gfx938 另提供 OCP 缩放 GEMM。不含分布式算子。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
 
 ## gfx938 的 OCP 8 位片段
 

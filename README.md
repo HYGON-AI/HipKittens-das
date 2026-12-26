@@ -3,7 +3,7 @@
 
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。前四项另提供训练反向。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -171,6 +171,24 @@ tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
 ```
 
 纯 HIP C++20 入口见 [rotary](kernels/hcu/rotary/kernel.cuh)、[softmax](kernels/hcu/softmax/kernel.cuh) 和 [layernorm / rmsnorm](kernels/hcu/layernorm/kernel.cuh)。用 `hk_ops::tensor<T>{ptr, {rows, cols}}` 描述当前设备的连续存储，可传第三个参数指定元素步长供校验。各命名空间的 `launch` 参数顺序同 Python，末尾可传同卡 `hipStream_t`，默认空流。调用方负责存储和 stream 的生命周期，详见 [独立测试](kernels/hcu/ops/standalone.cpp) 和 [Python 测试](kernels/hcu/ops/test.py)。
+
+## RoPE、Softmax 与归一化反向
+
+双架构均支持 BF16、FP16。仅计算指定的梯度，由调用方预分配连续输出，所有输出须彼此独立并与输入不重叠。见 [C++ 入口](kernels/hcu/ops_bwd/kernel.cuh) 中的 `hk_ops::backward` 和 [独立测试](kernels/hcu/ops_bwd/standalone.cpp)。`make check` 同时构建并测试 `ops_bwd` 和 `tk_ops_bwd.so`。
+
+```python
+import tk_ops_bwd as bwd
+
+bwd.rotary_backward(dout, cos, sin, dx)
+bwd.softmax_backward(dout, y, dx)
+bwd.rmsnorm_backward(dout, x, weight, dx, eps=1e-5, dw=dw, rstd=rstd)
+bwd.layernorm_backward(dout, x, weight, dx, dw=dw, db=db, mean=mean, rstd=rstd)
+```
+
+- 宽度与秩沿用对应前向。RoPE 对旋转区施加转置，尾段透传。Softmax 使用已存的同类型概率 `y`，不重新归一化。
+- 归一化要求正有限 `eps`，默认 `1e-5`。可传 `residual` 复现前向同精度舍入后的和，也可直接以该和作为 `x`。可选 `d_residual` 写入与 `dx` 相同的梯度。此接口只接收归一化输出的上游梯度。
+- 可省略统计量并在 FP32 重算，或传入同一前向的连续 FP32 统计量，形状为 `[rows]` 或输入去掉末维。RMSNorm 接收 `rstd`，LayerNorm 要求 `mean` 与 `rstd` 同时提供或同时省略。
+- 可选 `dw` 和 LayerNorm 的 `db` 为宽度向量，各自支持输入类型或 FP32。常规流按固定次序归并分片。图捕获无需外部工作区，多行且请求列梯度时使用两个节点，其余一个节点。两条路径归约次序可能不同。
 
 ## FlashAttention / GQA 前向
 

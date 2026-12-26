@@ -341,3 +341,25 @@ __device__ void smoke_fp8(rt_fp8e4m3<16,32>& a, rt_fp8e5m2<16,32>& b, rt_fl<16,1
     return;
 }
 #endif
+
+#include "kernels/hcu/ops_bwd/kernel.cuh"
+namespace hk_ops::backward {
+static_assert(requires(tensor<kittens::bf16> a,tensor<kittens::half> b,norm_options<kittens::half> o) {
+    rotary(a,a,a,a,nullptr);
+    softmax(b,b,b);
+    rmsnorm(a,a,a,a);
+    layernorm(b,b,b,b,o,nullptr);
+});
+#ifdef BAD_BWD_TYPE
+norm_options<float> bad;
+#endif
+#ifdef BAD_BWD_MIX
+void fail(tensor<kittens::half> a,tensor<kittens::bf16> b) {
+    softmax(a,a,b);
+    return;
+}
+#endif
+#ifdef BAD_BWD_BOOL
+epsilon bad(true);
+#endif
+} // namespace hk_ops::backward
