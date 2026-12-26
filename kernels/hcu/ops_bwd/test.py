@@ -118,10 +118,74 @@ def reject(dtype):
     return len(tests)
 
 
+def attention_checks(dtype):
+    device = "cuda"
+    for dim in (32, 64, 128, 256):
+        def random(shape):
+            return torch.randn(shape, dtype=dtype, device=device) * .4
+
+        dy, q = (random((2, 33, 4, dim)) for _ in range(2))
+        k, v = (random((2, 17, 2, dim)) for _ in range(2))
+        dq, dk, dv = (torch.full_like(x, torch.nan) for x in (q, k, v))
+        # The first rows have no legal keys, the next has exactly one.
+        a, b, c = (x.double().requires_grad_() for x in (q, k, v))
+        def kv(x):
+            return x.transpose(1, 2).repeat_interleave(2, dim=1)
+        score = (a.transpose(1, 2) @ kv(b).transpose(-1, -2)) * .125
+        diag = torch.arange(17, device=device)[None, :] - torch.arange(33, device=device)[:, None]
+        score = score.masked_fill((diag < -17) | (diag > -3), -torch.inf)
+        lse = score.logsumexp(-1).float()
+        prob = score.masked_fill(~lse.isfinite().unsqueeze(-1), 0.).softmax(-1)
+        out = (prob.masked_fill(~score.isfinite(), 0.) @ kv(c)).transpose(1, 2)
+        gold = torch.autograd.grad(out, (a, b, c), dy.double())
+        args = [dy, q, k, v, out.to(dtype).contiguous(), lse, dq, dk, dv]
+        bwd.attention_backward(*args, True, -3, .125, window_left=14)
+        for actual, ref in zip((dq, dk, dv), gold):
+            check(actual, ref)
+        assert not dq[:, :4].count_nonzero()
+        x = q.flatten(0, 1)
+        grad = dq.flatten(0, 1)
+        grad.fill_(torch.nan)
+        empty = k.new_empty((0, 2, dim))
+        cq = torch.tensor([0, 0, 66], device=device, dtype=torch.int32)
+        ck = torch.zeros_like(cq)
+        saved = lse.new_full((4, 66), -torch.inf)
+        packed = [x, x, empty, empty, torch.zeros_like(x), saved, grad, empty, empty, cq, ck, 66, 0]
+        bwd.attention_varlen_backward(*packed)
+        assert not grad.count_nonzero()
+        # Split-Q must not touch unused capacity, including after an empty segment.
+        cache = k.flatten(0, 1)
+        key, value = (torch.full_like(cache, -123.) for _ in range(2))
+        grad.fill_(-123.)
+        short = torch.tensor([0, 1, 1], device=device, dtype=torch.int32)
+        bwd.attention_varlen_backward(x, x, cache, cache, x, saved, grad, key, value,
+                                      short, short, 1, 1)
+        for dst in (grad, key, value):
+            assert not dst[0].count_nonzero() and (dst[1:] == -123).all()
+    bad = [
+        lambda: bwd.attention_backward(*args, causal_offset=1),
+        lambda: bwd.attention_backward(*args, window_left=True),
+        lambda: bwd.attention_backward(*args, scale=float("inf")),
+        lambda: bwd.attention_backward(*args[:5], saved, *args[6:]),
+        lambda: bwd.attention_backward(*args[:8], dk),
+        lambda: bwd.attention_backward(*args[:6], dy, dk, dv),
+        lambda: bwd.attention_varlen_backward(*packed[:-1], False),
+        lambda: bwd.attention_varlen_backward(*packed[:9], cq.long(), *packed[10:]),
+    ]
+    for call in bad:
+        try:
+            call()
+        except (TypeError, ValueError, RuntimeError):
+            continue
+        raise AssertionError("accepted invalid attention gradient argument")
+    print("PASS", dtype, "attention gradients, rejects", len(bad))
+
+
 if __name__ == "__main__":
     torch.manual_seed(74)
     with torch.cuda.stream(torch.cuda.Stream()):
         for typ in (torch.bfloat16, torch.float16):
+            attention_checks(typ)
             for offset in (0, 9):
                 for width in (16, 128, 256, 304, 1024, 1536, 3072, 3584, 4096, 5120, 8192):
                     run(typ, 129, width, offset)

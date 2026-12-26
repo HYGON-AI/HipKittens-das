@@ -350,6 +350,23 @@ static_assert(requires(tensor<kittens::bf16> a,tensor<kittens::half> b,norm_opti
     rmsnorm(a,a,a,a);
     layernorm(b,b,b,b,o,nullptr);
 });
+static_assert(!std::is_convertible_v<bool,fa::index_arg<int>>);
+static_assert(requires(tensor<kittens::bf16> x,tensor<float> l,hk_ops::attention::prefix_view c) {
+    attention(x,x,x,x,x,l,x,x,x);
+    attention_varlen(x,x,x,x,x,l,x,x,x,c,c,16,16);
+});
+#if defined(BAD_ATTN_BWD_MIX) || defined(BAD_ATTN_BWD_LSE) || defined(BAD_ATTN_BWD_KV)
+void bad_attention(tensor<kittens::bf16> a,tensor<kittens::half> b,tensor<float> l) {
+#if defined(BAD_ATTN_BWD_MIX)
+    attention(a,a,a,a,a,l,a,a,b);
+#elif defined(BAD_ATTN_BWD_LSE)
+    attention(a,a,a,a,a,a,a,a,a);
+#else
+    attention_varlen(a,a,b,b,a,l,a,a,a,{},{},4,4);
+#endif
+    return;
+}
+#endif
 #ifdef BAD_BWD_TYPE
 norm_options<float> bad;
 #endif

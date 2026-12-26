@@ -7,6 +7,7 @@
 
 | 上游参考 | 本工程实现 | 适配范围 |
 | --- | --- | --- |
+| `kernels/cdna4/attn/{gqa_backwards,gqa_causal_backwards}/` | [注意力反向](../kernels/hcu/attn/backward.cuh)、[四波协作核](../kernels/hcu/attn/bwd_core.cuh)、[反向绑定](../kernels/hcu/ops_bwd/binding.cpp) | 双架构稠密与打包变长 GQA，支持滑动窗口和四档头维。按查询与键分两次扫描，以 FP32 定序归并替代全局浮点原子累加。图捕获无需临时分配 |
 | 本工程四个前向算子的导数 | [反向聚合入口](../kernels/hcu/ops_bwd/kernel.cuh)、[RoPE](../kernels/hcu/rotary/backward.cuh)、[Softmax](../kernels/hcu/softmax/backward.cuh)、[归一化](../kernels/hcu/layernorm/backward.cuh) | 独立双架构训练模块，支持可选前向统计量、确定性列梯度归约与无外部工作区的图捕获 |
 | `kernels/cdna4/epilogue_fusion/gemm_base.cuh`、`epilogues/`、`ops/` | [动态分块和确定性归并](../kernels/hcu/gemm/epilogue/tile.cuh)、[累加器写回](../kernels/hcu/gemm/epilogue/apply.cuh) | 双架构 BF16/FP16，按行映射成对权重，覆盖逐元素、广播、SwiGLU、两种 RoPE 和独立三输出 QKV。新增 bias，采用 FP32 计算与最近偶数舍入 |
 | `kernels/cdna4/epilogue_fusion/aux_reduce.cuh`、`hk.py`、`tests/` | [C++ 分派](../kernels/hcu/gemm/epilogue/kernel.cuh)、[Python 聚合入口](../kernels/hcu/gemm/epilogue/binding.cpp)、[独立程序](../kernels/hcu/gemm/epilogue/standalone.cpp)、[测试](../kernels/hcu/gemm/epilogue/test.py) | 支持 inv_rms、residual_rms、residual_rms_gamma，尾列按真实宽度归约。图捕获使用调用方提供的 FP32 分块平方和缓冲。全部 15 个操作的形状和公式见 [接口说明](../README.md) |

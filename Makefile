@@ -6,7 +6,7 @@ include make/hcu.mk
 FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
 BWD := kernels/hcu/ops_bwd
-BWD_HEADERS := $(wildcard $(BWD)/*.cuh) $(addprefix kernels/hcu/,rotary/backward.cuh softmax/backward.cuh layernorm/backward.cuh ops/tensor.cuh ops/rows.cuh softmax/kernel.cuh)
+BWD_HEADERS := $(wildcard $(BWD)/*.cuh) $(addprefix kernels/hcu/attn/,varlen.cuh bwd_core.cuh backward.cuh) $(addprefix kernels/hcu/,rotary/backward.cuh softmax/backward.cuh layernorm/backward.cuh ops/tensor.cuh ops/rows.cuh softmax/kernel.cuh)
 standalone: $(OUT)/ops_bwd
 python: $(OUT)/tk_ops_bwd.so
 $(OUT)/ops_bwd: $(BWD)/standalone.cpp tests/common/test.hpp $(BWD_HEADERS) $(CONFIG) $(HEADERS)

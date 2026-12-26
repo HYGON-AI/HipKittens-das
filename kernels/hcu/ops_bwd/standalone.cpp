@@ -142,6 +142,50 @@ void check(int rows,int d,int pad,hipStream_t st) {
     reject([&]{ bw::layernorm(grad,in,weight,dx,bad,st); });
     return;
 }
+
+template<class T>
+void check_attention(hipStream_t st) {
+    using KV=attention::kv_view<T>;
+    for (int d : {32,64,128,256}) {
+        // Two equal keys and two grouped queries. With constant V,
+        // logits have zero gradient and each value receives two ones.
+        int n=4*d;
+        vector<T> ones(n,narrow<T>(1.f));
+        vector<T> init(n,narrow<T>(NAN));
+        buffer<T> a(ones),b(ones),c(ones),delta(init),keys(init),values(init);
+        buffer<float> lse(vector<float>(4,std::log(2.f)+1.f));
+        tensor<T> q(a.ptr,{1,2,2,d}), k(b.ptr,{1,2,1,d}), v(c.ptr,{1,2,1,d});
+        tensor<T> dq(delta.ptr,{1,2,2,d}), dk(keys.ptr,{1,2,1,d}), dv(values.ptr,{1,2,1,d});
+        tensor<float> l(lse.ptr,{1,2,2});
+        bw::attention(q,q,k,v,q,l,dq,dk,dv,false,0,{},1.f/d,st);
+        HK_CHECK(hipStreamSynchronize(st));
+        auto check_all=[&](auto& x,int count,float expected) {
+            auto data=x.read();
+            for (int j=0; j<count; ++j)
+                if (expand(data[j])!=expected) throw std::runtime_error("bad attention gradient");
+            ++passed;
+            return;
+        };
+        check_all(delta,n,0);
+        check_all(keys,2*d,0);
+        check_all(values,2*d,2);
+        buffer<int32_t> cq(vector<int32_t>{0,0,2}), ck(vector<int32_t>{0,0,0});
+        tensor<T> x(a.ptr,{2,2,d}), dx(delta.ptr,{2,2,d});
+        KV empty(nullptr,0,1,d);
+        HK_CHECK(hipMemsetAsync(delta.ptr,255,n*sizeof(T),st));
+        vector<float> neg_inf(4,-INFINITY);
+        HK_CHECK(hipMemcpyAsync(lse.ptr,neg_inf.data(),4*sizeof(float),hipMemcpyHostToDevice,st));
+        bw::attention_varlen(x,x,empty,empty,x,{lse.ptr,{2,2}},dx,empty,empty,
+                             {cq.ptr,3},{ck.ptr,3},2,0,false,{},std::nullopt,st);
+        HK_CHECK(hipStreamSynchronize(st));
+        check_all(delta,n,0);
+        try {
+            bw::attention(q,q,k,v,q,l,dq,dk,dk,false,0,{},std::nullopt,st);
+            throw std::runtime_error("accepted overlapping gradients");
+        } catch (const std::invalid_argument&) { ++rejected; }
+    }
+    return;
+}
 } // namespace
 int main() {
     hipStream_t stream{};
@@ -150,6 +194,8 @@ int main() {
         check<kittens::bf16>(129,d,pad,stream);
         check<kittens::half>(129,d,pad,stream);
     }
+    check_attention<kittens::bf16>(stream);
+    check_attention<kittens::half>(stream);
     HK_CHECK(hipStreamDestroy(stream));
     std::cout<<"PASS backward outputs="<<passed<<" rejects="<<rejected<<'\n';
     return 0;

@@ -72,7 +72,7 @@ public:
     PoolLease(hipStream_t stream, size_t bytes) : st(stream) {
         int dev;
         HK_CHECK(hipGetDevice(&dev));
-        if (dev>=0 && dev<16) {
+        if (bytes<=slot_bytes && dev>=0 && dev<16) {
             unsigned long long raw = 0;
             uint64_t tag = 1;
             if (st) {

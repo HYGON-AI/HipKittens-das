@@ -5,3 +5,4 @@
 #include "../rotary/backward.cuh"
 #include "../softmax/backward.cuh"
 #include "../layernorm/backward.cuh"
+#include "../attn/backward.cuh"

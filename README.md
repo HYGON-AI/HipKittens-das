@@ -3,7 +3,7 @@
 
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。前四项另提供训练反向。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -189,6 +189,26 @@ bwd.layernorm_backward(dout, x, weight, dx, dw=dw, db=db, mean=mean, rstd=rstd)
 - 归一化要求正有限 `eps`，默认 `1e-5`。可传 `residual` 复现前向同精度舍入后的和，也可直接以该和作为 `x`。可选 `d_residual` 写入与 `dx` 相同的梯度。此接口只接收归一化输出的上游梯度。
 - 可省略统计量并在 FP32 重算，或传入同一前向的连续 FP32 统计量，形状为 `[rows]` 或输入去掉末维。RMSNorm 接收 `rstd`，LayerNorm 要求 `mean` 与 `rstd` 同时提供或同时省略。
 - 可选 `dw` 和 LayerNorm 的 `db` 为宽度向量，各自支持输入类型或 FP32。常规流按固定次序归并分片。图捕获无需外部工作区，多行且请求列梯度时使用两个节点，其余一个节点。两条路径归约次序可能不同。
+
+## FlashAttention / GQA 训练反向
+
+双架构 BF16、FP16，支持 `D=32/64/128/256` 和 `H % Hkv == 0`。使用对应[前向](kernels/hcu/attn/kernel.cuh)保存的输出和 FP32 自然对数 LSE。传入相同的掩码、偏移与缩放，三个预分配梯度与对应输入同形同类型，互不重叠且不与输入重叠。
+
+```python
+import tk_ops_bwd as bwd
+
+bwd.attention_backward(dout, q, k, v, out, lse, dq, dk, dv,
+                       causal=False, causal_offset=0, scale=None,
+                       window_left=-1, window_right=-1)
+bwd.attention_varlen_backward(dout, q, k, v, out, lse, dq, dk, dv,
+                             cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                             causal=False, scale=None, window_left=-1, window_right=-1)
+```
+
+- 稠密 Q、K 分别为 `[B,Nq,H,D]`、`[B,Nk,Hkv,D]`，LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`。窗口中心为 `q + causal_offset`，无窗且非因果时偏移须为零。
+- 变长 Q、K 分别为 `[Tq,H,D]`、`[Tk,Hkv,D]`，LSE 为 `[H,Tq]`。设备端 int32 前缀须从零开始单调覆盖有效 token，每段不超过主机上限。按段右下对齐，允许空段和 `Tk=0`。不写前缀末项之后的预留容量。
+- 负半径表示该侧无界，因果时右半径按零处理。默认比例为 `1/sqrt(D)`。仅支持有限激活与有限有效分数。全掩码行的 dQ、无查询覆盖的 dK 和 dV 均为零。
+- [C++ 入口](kernels/hcu/attn/backward.cuh) 为 `hk_ops::backward::attention`、`attention_varlen`。输出参数后，前者接收因果标志、偏移、窗口、可选比例与流，后者接收两组前缀与长度上限、因果标志、窗口、可选比例与流。常规流按固定顺序归并分片，图捕获重算行点积，使用两个节点且不租工作区。两种归约顺序可能产生舍入差异。
 
 ## FlashAttention / GQA 前向
 
