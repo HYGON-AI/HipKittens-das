@@ -7,6 +7,8 @@
 
 | 上游参考 | 本工程实现 | 适配范围 |
 | --- | --- | --- |
+| `kernels/cdna4/epilogue_fusion/gemm_base.cuh`、`epilogues/`、`ops/` | [动态分块和确定性归并](../kernels/hcu/gemm/epilogue/tile.cuh)、[累加器写回](../kernels/hcu/gemm/epilogue/apply.cuh) | 双架构 BF16/FP16，按行映射成对权重，覆盖逐元素、广播、SwiGLU、两种 RoPE 和独立三输出 QKV。新增 bias，采用 FP32 计算与最近偶数舍入 |
+| `kernels/cdna4/epilogue_fusion/aux_reduce.cuh`、`hk.py`、`tests/` | [C++ 分派](../kernels/hcu/gemm/epilogue/kernel.cuh)、[Python 聚合入口](../kernels/hcu/gemm/epilogue/binding.cpp)、[独立程序](../kernels/hcu/gemm/epilogue/standalone.cpp)、[测试](../kernels/hcu/gemm/epilogue/test.py) | 支持 inv_rms、residual_rms、residual_rms_gamma，尾列按真实宽度归约。图捕获使用调用方提供的 FP32 分块平方和缓冲。全部 15 个操作的形状和公式见 [接口说明](../README.md) |
 | `include/kittens.cuh`、`include/cdna3/includes.cuh`、`kernels/common.mk` | [入口](../include/kittens.cuh)、[构建配置](../make/hcu.mk) | 显式选择 gfx936 或 gfx938，分离纯 HIP 目标和 Python 扩展，检查宏与设备编译目标 |
 | `include/cdna3/common/` | [BF16 和 FP16 类型及转换](../include/hcu/common/base_types.cuh)、[gfx936](../include/hcu/arch/gfx936/intrinsics.cuh)、[gfx938](../include/hcu/arch/gfx938/intrinsics.cuh) | wave64，BF16 和 FP16 标量及成对转换，按目标选择 MMAC 与舍入实现 |
 | `include/cdna3/types/` | [动态全局视图](../include/hcu/types/global/gl.cuh)、[寄存器 tile](../include/hcu/types/register/rt.cuh)、[共享 tile](../include/hcu/types/shared/st.cuh) | 保留坐标、行列布局与分块，64×32 和 32×32 的共享 tile 采用 XOR 地址映射 |

@@ -7,6 +7,15 @@ FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
 OPS_HEADERS := $(wildcard $(OPS)/*.cuh) $(addprefix kernels/hcu/,rotary/kernel.cuh softmax/kernel.cuh layernorm/kernel.cuh attn/varlen.cuh attn/long.cuh attn/kernel.cuh attn/paged.cuh attn/decode.cuh attn/fp8.cuh attn/fp8_core.cuh attn/fp8_prefill.cuh attn/fp8_stream.cuh gemm/shared/workspace.cuh)
 GEMM_HEADERS := $(wildcard kernels/hcu/gemm/shared/*.cuh $(KERNEL)/*.cuh $(FP16)/*.cuh)
+EPI := kernels/hcu/gemm/epilogue
+EPI_HEADERS := $(wildcard $(EPI)/*.cuh) $(OPS)/tensor.cuh $(GEMM_HEADERS)
+standalone: $(OUT)/gemm_epilogue
+python: $(OUT)/tk_epilogue.so
+$(OUT)/gemm_epilogue: $(EPI)/standalone.cpp tests/common/test.hpp $(EPI_HEADERS) $(CONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
+$(OUT)/tk_epilogue.so: $(EPI)/binding.cpp $(EPI_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
+-include $(OUT)/gemm_epilogue.d $(OUT)/tk_epilogue.so.d
 ifeq ($(HCU_ARCH),gfx938)
 FP8 := kernels/hcu/gemm/fp8fp32
 FP8_HEADERS := $(wildcard $(FP8)/*.cuh)
@@ -23,7 +32,7 @@ endif
 all: headers unit standalone
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
@@ -41,6 +50,8 @@ $(OUT)/tk_ops.so: $(OPS)/binding.cpp $(OPS_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 $(OUT)/tk_kernel.so: $(KERNEL)/binding.cpp $(GEMM_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
 check: all python
+	$(OUT)/gemm_epilogue
+	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(EPI)/test.py
 	$(OUT)/wave
 	$(OUT)/gemm
 	$(OUT)/gemm_fp16

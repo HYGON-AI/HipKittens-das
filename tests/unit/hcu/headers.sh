@@ -11,7 +11,7 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/varlen attn/long attn/kernel attn/paged attn/decode; do
+for header in ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/varlen attn/long attn/kernel attn/paged attn/decode gemm/epilogue/{apply,tile,kernel}; do
     echo "#include \"kernels/hcu/$header.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent $header"
@@ -30,7 +30,7 @@ for dtype in "${types[@]}"; do
 done
 "$HIPCXX" "$@" -DFP16_FIRST -c tests/unit/hcu/headers.cpp -o "$out/reverse.o"
 echo "PASS both GEMM include orders"
-tags=(BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
+tags=(BAD_EPILOGUE_TYPE BAD_EPILOGUE_MIX BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
       BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
       BAD_FLOAT_MMA BAD_TRANSPOSE BAD_SLICE
       BAD_AB_LAYOUT BAD_AB_K BAD_ABt_LAYOUT BAD_ABt_K BAD_AtB_LAYOUT BAD_AtB_K BAD_AtBt_LAYOUT BAD_AtBt_K
@@ -51,6 +51,8 @@ for tag in "${tags[@]}"; do
         echo "unexpected success $tag"; exit 1
     fi
     case "$tag" in
+        BAD_EPILOGUE_TYPE) expected="constraints not satisfied" ;;
+        BAD_EPILOGUE_MIX) expected="no matching function for call to 'launch'" ;;
         BAD_FP8_ATTN) expected="OCP FP8 attention requires KITTENS_GFX938" ;;
         BAD_FP8_ATTN_TYPE) expected="no matching constructor" ;;
         BAD_FP8_GEMM) expected="Scaled FP8 GEMM requires KITTENS_GFX938" ;;

@@ -59,6 +59,41 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 
 三个参数均为同卡、连续的二维张量，必须同为 `torch.bfloat16` 或同为 `torch.float16`，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
 
+## 动态形状融合 GEMM
+
+两种架构的 `make check` 都会构建并运行 [gemm_epilogue](kernels/hcu/gemm/epilogue/standalone.cpp) 和 [tk_epilogue.so](kernels/hcu/gemm/epilogue/binding.cpp)。扩展提供一个异步入口，在当前流写入预分配输出，返回 `None`。C++ 用 [kernel.cuh](kernels/hcu/gemm/epilogue/kernel.cuh) 中的 `hk_gemm::epilogue::launch(op, a, bt, out, options, stream)`。张量使用 `hk_ops::tensor<T>`，操作用 `op::silu` 等枚举，附加参数放入 `options<T>`。
+
+```python
+import torch
+import tk_epilogue as epi
+
+m, n, k = 17, 130, 33
+x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+w = torch.randn(n, k, device=x.device, dtype=x.dtype)
+h = torch.empty(m, n, device=x.device, dtype=x.dtype)
+r = torch.empty(m, device=x.device, dtype=torch.float32)
+partials = r.new_empty(((n + 15) // 16, m))
+epi.dispatch("inv_rms", x, w, h, r=r, partials=partials)
+y = h.new_empty((m, n // 2))
+epi.dispatch("rmsnorm_swiglu", x, w, y, r=r)
+```
+
+设 `Z = a[M,K] @ bt[N,K].T`。M、N、K 为正整数，满足索引、分配与网格上限。输入输出均为同卡连续张量，除注明 FP32 的参数外同为 BF16 或 FP16。禁止任一输出与输入或另一输出重叠。以下参数均按需提供，额外参数会被拒绝。融合在 FP32 累加器上计算，最后按最近偶数舍入。
+
+| `dispatch(op, a, bt, out, **kwargs)` | 关键字与语义 |
+| --- | --- |
+| `noop`、`silu`、`scale` | 原 GEMM、SiLU(Z)、Z 乘有限主机标量或设备 FP32 `scale[1]`。C++ 对应 `alpha` 或 `scale` |
+| `bias`、`residual_add` | 分别加 `bias[N]` 或 `residual[M,N]` |
+| `rmsnorm`、`rmsnorm_scale` | 乘外部 FP32 `r[M]`，后者再乘 `gamma[N]`。输入通道权重需预先应用 |
+| `swiglu`、`rmsnorm_swiglu` | N 为偶数。后者先乘 r，再按前后半列得到 gate 和 up，输出 `SiLU(gate)*up`，宽 N/2 |
+| `rope`、`rmsnorm_rope` | 按头旋转，后者先乘 r |
+| `qkv` | `bt`、`wk`、`wv` 独立投影并乘 r，仅 Q/K 旋转。直接写 `out[M,N]`、`out_k[M,V]`、`out_v[M,V]`，两个附加权重均为 `[V,K]` |
+| `inv_rms`、`residual_rms`、`residual_rms_gamma` | 令 H 为 Z，后两者再加 residual。写出 H 和 FP32 `r[M] = rsqrt(mean(H², dim=1)+eps)`。最后一项还写 `hg[M,N] = H * gamma[N]`。统计量和 hg 均使用窄化前的 H |
+
+旋转头宽 Dh 为正偶数且整除每个投影宽度。传 `cos, sin` 各 `[M,Dh/2]` 时按分半对计算 `(x*c-y*s, y*c+x*s)`，传交错 `cos_sin[M,Dh]` 时按相邻对计算 `(x*c+y*s, y*c-x*s)`。两种表互斥。
+
+行归约可给有限正数 `eps`（默认 1e-5）与 FP32 `partials[ceil(N/16),M]`。捕获 HIP Graph 时行归约必须显式给出 partials，形成两个节点。其余入口捕获为单核。捕获期间停用 Split-K，累加次序可能与普通流不同。普通流按容量缩减分片，使用独立事件池，每卡最多缓存四个 4 MiB 槽。超大行归约或池争用时可临时异步分配。测试见 [test.py](kernels/hcu/gemm/epilogue/test.py)。
+
 ## gfx938 缩放 FP8 GEMM
 
 [纯 HIP 入口](kernels/hcu/gemm/fp8fp32/kernel.cuh)与独立扩展 `tk_fp8.so` 接受已量化的 OCP `E4M3FN` 和 `E5M2`，两侧可混用。C++ 对应 `kittens::fp8e4m3` 和 `kittens::bf8`。拒绝 FNUZ 和裸整型。`A[M,K]` 与 `Bt[N,K]` 的点积和缩放均以 FP32 计算，最终按最近偶数舍入到 BF16 或 FP16，也可直接输出 FP32。

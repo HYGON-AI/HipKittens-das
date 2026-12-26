@@ -32,6 +32,24 @@ fp8_view invalid_input{static_cast<int*>(nullptr),{1,2,64}};
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #endif
 
+#include "kernels/hcu/gemm/epilogue/kernel.cuh"
+namespace hk_gemm::epilogue {
+static_assert(requires(tensor<bf16> a,tensor<half> b,options<half> o,hipStream_t stream) {
+    launch(op::silu,a,a,a);
+    launch(op::qkv,b,b,b,o,stream);
+});
+static_assert(!std::is_constructible_v<number,bool>);
+#ifdef BAD_EPILOGUE_TYPE
+options<float> bad;
+#endif
+#ifdef BAD_EPILOGUE_MIX
+void test_mixed(tensor<bf16> a,tensor<half> b) {
+    launch(op::silu,a,a,b);
+    return;
+}
+#endif
+} // namespace hk_gemm::epilogue
+
 #if defined(KITTENS_GFX938) || defined(BAD_FP8_GEMM)
 #include "kernels/hcu/gemm/fp8fp32/kernel.cuh"
 #endif
