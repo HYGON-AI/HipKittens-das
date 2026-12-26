@@ -735,19 +735,23 @@ __global__ __launch_bounds__(D) void join_parts(Paged<T> p) {
 
 inline hk_gemm::detail::Slot split_pool[16][4];
 
+template<class T>
+inline bool aligned_io(const Paged<T>& p) {
+    return !((uintptr_t(p.q)|uintptr_t(p.k)|uintptr_t(p.v)|uintptr_t(p.o))&15);
+}
+
 template<int D, class T>
-inline int partitions(const Paged<T>& p, int fold, int extent, hipStream_t stream) {
-    constexpr int K=8192/D;
-    if (p.cq || p.nq>4 || extent<std::max(512,8*K)) return 1;
-    int device, cu;
-    HK_CHECK(hipGetDevice(&device));
-    HK_CHECK(hipDeviceGetAttribute(&cu,hipDeviceAttributeMultiprocessorCount,device));
-    int c=p.batch*(p.h/fold);
-    if (c>cu || (2*c>cu && extent<std::max(8192,128*K))) return 1;
+inline bool long_eligible(const Paged<T>& p, bool aligned) {
+    return D!=32 && aligned && p.page%16==0 && int64_t(p.hk)*16384<=UINT32_MAX &&
+           p.nk>=(D==64 ? 128 : D==128 ? 64 : 1);
+}
+
+template<int D, class T>
+inline int bounded_splits(const Paged<T>& p, int limit, hipStream_t stream) {
+    if (limit<2) return 1;
     hipStreamCaptureStatus state;
     HK_CHECK(hipStreamIsCapturing(stream,&state));
     if (state!=hipStreamCaptureStatusNone) return 1;
-    int limit=std::min({32,extent/K,(2*cu+c-1)/c});
     int n=1;
     while (2*n<=limit) n*=2;
     constexpr size_t slot_bytes=hk_gemm::detail::max_partials*hk_gemm::detail::partial_bytes;
@@ -755,12 +759,37 @@ inline int partitions(const Paged<T>& p, int fold, int extent, hipStream_t strea
     return n;
 }
 
+template<int D, class T, class Issue>
+inline void split_launch(Paged<T>& p, Issue issue, hipStream_t stream) {
+    constexpr size_t unit=hk_gemm::detail::partial_bytes;
+    size_t bytes=size_t(p.ld)*p.h*p.splits*(D+1)*sizeof(float);
+    hk_gemm::detail::PoolLease<split_pool> lease(stream,int((bytes+unit-1)/unit));
+    p.part=reinterpret_cast<float*>(lease.data());
+    issue();
+    join_parts<T,D><<<p.h*p.ld,D,0,stream>>>(p);
+    HK_CHECK(hipGetLastError());
+    lease.release();
+    return;
+}
+
 template<int D, class T>
-inline void issue_paged(Paged<T> p, int extent, hipStream_t stream) {
+inline int partitions(const Paged<T>& p, int fold, int extent, hipStream_t stream, int device) {
+    constexpr int K=8192/D;
+    if (p.cq || p.nq>4 || extent<std::max(512,8*K)) return 1;
+    int cu=hk_ops::detail::checked_cu(device);
+    int c=p.batch*(p.h/fold);
+    int threshold=p.nq==1 ? std::max(1024,8*K) : std::max(8192,128*K);
+    if (c>cu || (2*c>cu && extent<threshold)) return 1;
+    return bounded_splits<D>(p,std::min({32,extent/K,(2*cu+c-1)/c}),stream);
+}
+
+template<int D, class T>
+inline bool use_decode(Paged<T> p, int extent, hipStream_t stream, int device);
+
+template<int D, class T>
+inline void issue_paged(Paged<T> p, int extent, hipStream_t stream, int device) {
     if constexpr (D!=32) {
-        bool aligned=!((uintptr_t(p.q)|uintptr_t(p.k)|uintptr_t(p.v)|uintptr_t(p.o))&15);
-        if (aligned && p.page%16==0 && int64_t(p.hk)*16384<=UINT32_MAX &&
-            p.nk>=(D==64 ? 128 : D==128 ? 64 : 1)) {
+        if (long_eligible<D>(p,aligned_io(p))) {
             int fold=4;
             while ((p.h/p.hk)%fold) fold/=2;
             auto issue=[&]<int Q>() {
@@ -769,16 +798,9 @@ inline void issue_paged(Paged<T> p, int extent, hipStream_t stream) {
                 HK_CHECK(hipGetLastError());
                 return;
             };
-            p.splits=partitions<D>(p,fold,extent,stream);
+            p.splits=partitions<D>(p,fold,extent,stream,device);
             if (p.splits>1) {
-                constexpr size_t unit=hk_gemm::detail::partial_bytes;
-                size_t bytes=size_t(p.ld)*p.h*p.splits*(D+1)*sizeof(float);
-                hk_gemm::detail::PoolLease<split_pool> lease(stream,int((bytes+unit-1)/unit));
-                p.part=reinterpret_cast<float*>(lease.data());
-                issue.template operator()<16>();
-                join_parts<T,D><<<p.h*p.ld,D,0,stream>>>(p);
-                HK_CHECK(hipGetLastError());
-                lease.release();
+                split_launch<D>(p,[&]() { issue.template operator()<16>(); },stream);
             } else if (p.nq>=512 && (D!=64 || p.nk>=1024)) issue.template operator()<32>();
             else issue.template operator()<16>();
             return;
@@ -858,9 +880,9 @@ inline void submit_paged(tensor<T> q, cache_view<T> k, cache_view<T> v, tensor<T
     require(std::isfinite(factor),"attention scale must be finite");
     int device;
     HK_CHECK(hipGetDevice(&device));
-    if (k.pages()) hk_ops::detail::validate<T>(stream,{q,k.nonempty(),v.nonempty()},{out},lse);
+    if (k.pages()) hk_ops::detail::validate<T>(stream,{q,k.nonempty(),v.nonempty()},{out},lse,device);
     else {
-        hk_ops::detail::validate<T>(stream,{q},{out},lse);
+        hk_ops::detail::validate<T>(stream,{q},{out},lse,device);
         for (auto ptr : {k.data(),v.data()})
             if (ptr) check_extra(ptr,0,device,out,lse);
     }
@@ -884,12 +906,17 @@ inline void submit_paged(tensor<T> q, cache_view<T> k, cache_view<T> v, tensor<T
     Paged<T> p{q.data(),k.data(),v.data(),out.data(),lse.data(),mq,mk,h,hk,reverse,factor,
                cq.data,lengths.data,batch,tq,radius(win.left),causal ? 0 : radius(win.right),
                false,table.data,int(table.cols),k.pages(),k.page_size(),size_t(table.pitch),nullptr,1};
-    switch (d) {
-        case 32: return issue_paged<32>(p,extent,stream);
-        case 64: return issue_paged<64>(p,extent,stream);
-        case 128: return issue_paged<128>(p,extent,stream);
-        default: return issue_paged<256>(p,extent,stream);
-    }
+    // Keep existing instantiations ahead of the decode kernels in both TUs.
+    using BF=kittens::bf16;
+    using FP=kittens::half;
+    constexpr std::array bf{&issue_paged<32,BF>,&issue_paged<64,BF>,&issue_paged<128,BF>,&issue_paged<256,BF>};
+    constexpr std::array fp{&issue_paged<32,FP>,&issue_paged<64,FP>,&issue_paged<128,FP>,&issue_paged<256,FP>};
+    constexpr std::array small{&use_decode<32,T>,&use_decode<64,T>,&use_decode<128,T>,&use_decode<256,T>};
+    int i=d==32 ? 0 : d==64 ? 1 : d==128 ? 2 : 3;
+    if (small[i](p,extent,stream,device)) return;
+    if constexpr (std::is_same_v<T,BF>) bf[i](p,extent,stream,device);
+    else fp[i](p,extent,stream,device);
+    return;
 }
 } // namespace detail
 
@@ -916,3 +943,5 @@ inline void launch_paged_varlen(tensor<T> q, std::type_identity_t<cache_view<T>>
     return;
 }
 } // namespace hk_ops::attention
+
+#include "decode.cuh"

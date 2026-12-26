@@ -6,6 +6,7 @@
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"
 #include "kernels/hcu/attn/kernel.cuh"
+#include "kernels/hcu/attn/decode.cuh"
 #ifdef FP16_FIRST
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"

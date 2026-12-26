@@ -18,10 +18,30 @@ I integer(const obj& x) {
     return x.cast<I>();
 }
 
+// The module owns the capsule. Each callable also retains it so an imported
+// function remains valid if the module attribute is removed. No static Python
+// references survive interpreter shutdown.
+struct Handles {
+    py::module_ torch=py::module_::import("torch");
+    obj tensor=torch.attr("Tensor"), bf=torch.attr("bfloat16"), fp=torch.attr("float16");
+    obj f32=torch.attr("float32"), i32=torch.attr("int32"), strided=torch.attr("strided");
+};
+using Cache=std::optional<Handles>;
+
+const Handles& handles(const py::capsule& owner) {
+    auto& slot=*owner.get_pointer<Cache>();
+    if (!slot) {
+        // Import can temporarily release the GIL. Publish only a complete set.
+        Handles ready;
+        if (!slot) slot.emplace(std::move(ready));
+    }
+    return *slot;
+}
+
 template<class F>
-void dispatch(const obj& x, F submit) {
-    auto torch=py::module_::import("torch");
-    if (!py::isinstance(x,torch.attr("Tensor")) || !x.attr("is_cuda").cast<bool>())
+void dispatch(const py::capsule& owner, const obj& x, F submit) {
+    const auto& types=handles(owner);
+    if (!py::isinstance(x,types.tensor) || !x.attr("is_cuda").cast<bool>())
         throw py::value_error("expected a GPU tensor");
     obj dtype=x.attr("dtype");
     int device=x.attr("device").attr("index").cast<int>();
@@ -35,13 +55,13 @@ void dispatch(const obj& x, F submit) {
             constexpr bool prefix=std::is_same_v<U,int32_t>;
             if constexpr (!prefix && !table && !std::is_same_v<U,Cache> && !std::is_same_v<U,KV>)
                 if (optional && a.is_none()) return hk_ops::tensor<U>{};
-            if (!py::isinstance(a,torch.attr("Tensor")) || !a.attr("is_cuda").cast<bool>() ||
+            if (!py::isinstance(a,types.tensor) || !a.attr("is_cuda").cast<bool>() ||
                 a.attr("device").attr("index").cast<int>()!=device)
                 throw py::value_error("all tensors must be on the same GPU");
-            auto expected=(prefix || table) ? torch.attr("int32").ptr() :
-                          std::is_same_v<U,float> ? torch.attr("float32").ptr() : dtype.ptr();
+            auto expected=(prefix || table) ? types.i32.ptr() :
+                          std::is_same_v<U,float> ? types.f32.ptr() : dtype.ptr();
             if (a.attr("dtype").ptr()!=expected) throw py::value_error("dtype mismatch");
-            if (a.attr("layout").ptr()!=torch.attr("strided").ptr() ||
+            if (a.attr("layout").ptr()!=types.strided.ptr() ||
                 (!table && !a.attr("is_contiguous")().cast<bool>()) || a.attr("is_neg")().cast<bool>())
                 throw py::value_error("expected a contiguous dense tensor without a negative view bit");
             py::tuple shape=a.attr("shape");
@@ -68,11 +88,11 @@ void dispatch(const obj& x, F submit) {
                 return KV{reinterpret_cast<T*>(ptr),dims[0],dims[1],dims[2]};
             } else return hk_ops::tensor<U>{reinterpret_cast<U*>(ptr),std::span<const int64_t>(dims,shape.size())};
         };
-        submit(view(x),view,kittens::py::current_stream(torch,x));
+        submit(view(x),view,kittens::py::current_stream(types.torch,x));
         return;
     };
-    if (dtype.ptr()==torch.attr("bfloat16").ptr()) invoke.template operator()<kittens::bf16>();
-    else if (dtype.ptr()==torch.attr("float16").ptr()) invoke.template operator()<kittens::half>();
+    if (dtype.ptr()==types.bf.ptr()) invoke.template operator()<kittens::bf16>();
+    else if (dtype.ptr()==types.fp.ptr()) invoke.template operator()<kittens::half>();
     else throw py::value_error("expected bfloat16 or float16");
     guard.restore();
     return;
@@ -81,14 +101,16 @@ void dispatch(const obj& x, F submit) {
 
 PYBIND11_MODULE(tk_ops,m) {
     using py::arg;
-    m.def("dispatch_attention",[](const obj& q,const obj& k,const obj& value,const obj& out,
+    py::capsule owner(new Cache, [](void* p) { delete static_cast<Cache*>(p); });
+    m.add_object("_handles",owner);
+    m.def("dispatch_attention",[owner](const obj& q,const obj& k,const obj& value,const obj& out,
                                   bool causal,const obj& offset,const obj& scale,const obj& lse,
                                   const obj& left,const obj& right) {
         std::optional<float> factor;
         if (!scale.is_none()) factor=scale.cast<float>();
         auto off=integer<int64_t>(offset);
         hk_ops::attention::window win{integer<int>(left),integer<int>(right)};
-        dispatch(q,[&](auto a,auto v,hipStream_t st) {
+        dispatch(owner,q,[&](auto a,auto v,hipStream_t st) {
             auto z=v.template operator()<float>(lse,true);
             if (win.left<0 && win.right<0)
                 hk_ops::attention::launch(a,v(k),v(value),v(out),causal,off,factor,z,st);
@@ -97,14 +119,14 @@ PYBIND11_MODULE(tk_ops,m) {
     },arg("q"),arg("k"),arg("v"),arg("out"),arg("causal")=false,
        arg("causal_offset")=0,arg("scale")=py::none(),arg("lse")=py::none(),
        py::kw_only(),arg("window_left")=-1,arg("window_right")=-1);
-    m.def("dispatch_attention_varlen",[](const obj& q,const obj& k,const obj& value,const obj& out,
+    m.def("dispatch_attention_varlen",[owner](const obj& q,const obj& k,const obj& value,const obj& out,
                                          const obj& cq,const obj& ck,const obj& mq,const obj& mk,
                                          bool causal,const obj& scale,const obj& lse,
                                          const obj& left,const obj& right) {
         std::optional<float> factor;
         if (!scale.is_none()) factor=scale.cast<float>();
         hk_ops::attention::window win{integer<int>(left),integer<int>(right)};
-        dispatch(q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
+        dispatch(owner,q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
             using KV=hk_ops::attention::kv_view<T>;
             auto prefix=[&](const obj& x) { return v.template operator()<int32_t>(x); };
             hk_ops::attention::launch_varlen(a,v.template operator()<KV>(k),
@@ -114,46 +136,46 @@ PYBIND11_MODULE(tk_ops,m) {
     },arg("q"),arg("k"),arg("v"),arg("out"),arg("cu_seqlens_q"),arg("cu_seqlens_k"),
        arg("max_seqlen_q"),arg("max_seqlen_k"),arg("causal")=false,arg("scale")=py::none(),
        arg("lse")=py::none(),py::kw_only(),arg("window_left")=-1,arg("window_right")=-1);
-    m.def("dispatch_rotary",[](const obj& x,const obj& cos,const obj& sin,const obj& out) {
-        dispatch(x,[&](auto a,auto v,hipStream_t st) {
+    m.def("dispatch_rotary",[owner](const obj& x,const obj& cos,const obj& sin,const obj& out) {
+        dispatch(owner,x,[&](auto a,auto v,hipStream_t st) {
             hk_ops::rotary::launch(a,v(cos),v(sin),v(out),st);
             return;
         });
         return;
     },arg("x"),arg("cos"),arg("sin"),arg("out"));
-    m.def("dispatch_softmax",[](const obj& x,const obj& out) {
-        dispatch(x,[&](auto a,auto v,hipStream_t st) {
+    m.def("dispatch_softmax",[owner](const obj& x,const obj& out) {
+        dispatch(owner,x,[&](auto a,auto v,hipStream_t st) {
             hk_ops::softmax::launch(a,v(out),st);
             return;
         });
         return;
     },arg("x"),arg("out"));
-    m.def("dispatch_rmsnorm",[](const obj& x,const obj& weight,const obj& out,float eps,
+    m.def("dispatch_rmsnorm",[owner](const obj& x,const obj& weight,const obj& out,float eps,
                                 const obj& residual,const obj& out_resid) {
-        dispatch(x,[&](auto a,auto v,hipStream_t st) {
+        dispatch(owner,x,[&](auto a,auto v,hipStream_t st) {
             hk_ops::rmsnorm::launch(a,v(weight),v(out),eps,v(residual,true),v(out_resid,true),st);
             return;
         });
         return;
     },arg("x"),arg("weight"),arg("out"),arg("eps")=1e-5f,
        arg("residual")=py::none(),arg("out_resid")=py::none());
-    m.def("dispatch_layernorm",[](const obj& x,const obj& weight,const obj& bias,const obj& out,
+    m.def("dispatch_layernorm",[owner](const obj& x,const obj& weight,const obj& bias,const obj& out,
                                   float eps,const obj& residual,const obj& out_resid) {
-        dispatch(x,[&](auto a,auto v,hipStream_t st) {
+        dispatch(owner,x,[&](auto a,auto v,hipStream_t st) {
             hk_ops::layernorm::launch(a,v(weight),v(bias),v(out),eps,v(residual,true),v(out_resid,true),st);
             return;
         });
         return;
     },arg("x"),arg("weight"),arg("bias"),arg("out"),arg("eps")=1e-5f,
        arg("residual")=py::none(),arg("out_resid")=py::none());
-    m.def("dispatch_attention_paged",[](const obj& q,const obj& k,const obj& value,const obj& out,
+    m.def("dispatch_attention_paged",[owner](const obj& q,const obj& k,const obj& value,const obj& out,
             const obj& table,const obj& lengths,const obj& mk,
             bool causal,const obj& scale,const obj& lse,const obj& left,const obj& right) {
         using namespace hk_ops::attention;
         std::optional<float> factor;
         if (!scale.is_none()) factor=scale.cast<float>();
         window win{integer<int>(left),integer<int>(right)};
-        dispatch(q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
+        dispatch(owner,q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
             auto cache=[&](const obj& x) { return v.template operator()<cache_view<T>>(x); };
             auto ints=[&](const obj& x) { return v.template operator()<int32_t>(x); };
             launch_paged(a,cache(k),cache(value),v(out),
@@ -164,14 +186,14 @@ PYBIND11_MODULE(tk_ops,m) {
        arg("block_table"),arg("seqlens_k"),arg("max_seqlen_k"),
        arg("causal")=false,arg("scale")=py::none(),arg("lse")=py::none(),py::kw_only(),
        arg("window_left")=-1,arg("window_right")=-1);
-    m.def("dispatch_attention_paged_varlen",[](const obj& q,const obj& k,const obj& value,const obj& out,
+    m.def("dispatch_attention_paged_varlen",[owner](const obj& q,const obj& k,const obj& value,const obj& out,
             const obj& cq,const obj& table,const obj& lengths,const obj& mq,const obj& mk,
             bool causal,const obj& scale,const obj& lse,const obj& left,const obj& right) {
         using namespace hk_ops::attention;
         std::optional<float> factor;
         if (!scale.is_none()) factor=scale.cast<float>();
         window win{integer<int>(left),integer<int>(right)};
-        dispatch(q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
+        dispatch(owner,q,[&]<class T>(hk_ops::tensor<T> a,auto v,hipStream_t st) {
             auto cache=[&](const obj& x) { return v.template operator()<cache_view<T>>(x); };
             auto ints=[&](const obj& x) { return v.template operator()<int32_t>(x); };
             launch_paged_varlen(a,cache(k),cache(value),v(out),ints(cq),

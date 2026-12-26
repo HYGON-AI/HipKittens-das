@@ -320,6 +320,56 @@ void paged_attention(hipStream_t st) {
     reject(t,{reinterpret_cast<int32_t*>(y.ptr),2},ls);
     reject(t,lengths,{l.ptr,{h,2*n}});
 }
+
+template<class T>
+void decode_attention(hipStream_t st) {
+    using namespace hk_ops::attention;
+    constexpr int h=4;
+    buffer<int32_t> cq(vector<int32_t>{0,1,1});
+    constexpr int cases[][4] = {{1,32,2051,1025}, {8,32,2051,1025},
+                                {17,32,2051,1025}, {16,64,129,125}};
+    for (const auto& [page,d,n,valid] : cases) {
+        buffer<T> a(vector<T>(2*h*d,quant<T>(0))), y(vector<T>(2*h*d,quant<T>(NAN)));
+        buffer<float> l(2*h);
+        buffer<int32_t> len(vector<int32_t>{n,0});
+        int pages=(n+page-1)/page;
+        // Written tokens are finite. Only unused tail slots and the spare page are NaN.
+        vector<T> pool((pages+1)*page*d,quant<T>(NAN));
+        std::fill_n(pool.begin(),(n-valid)*d,quant<T>(-50));
+        std::fill(pool.begin()+(n-valid)*d,pool.begin()+n*d,quant<T>(1));
+        buffer<T> kv(pool);
+        vector<int32_t> ids(2*pages,-1);
+        for (int i=0; i<pages; ++i) ids[i]=i;
+        buffer<int32_t> tab(ids);
+        cache_view<T> cache{kv.ptr,pages+1,page,1,d};
+        table_view table{tab.ptr,2,pages,pages};
+        tensor<T> x{a.ptr,{2,1,h,d}}, o{y.ptr,{2,1,h,d}};
+        auto check=[&](int rows) {
+            HK_CHECK(hipStreamSynchronize(st));
+            auto values=y.read();
+            auto logs=l.read();
+            for (int i=0; i<rows*h*d; ++i)
+                if (expand(values[i])!=(i<h*d ? 1 : 0)) throw std::runtime_error("decode output");
+            for (int i=0; i<h; ++i) {
+                if (!(std::abs(logs[i]-std::log(float(valid)))<3e-4f))
+                    throw std::runtime_error("decode window LSE");
+                if (rows==2 && logs[h+i]!=-INFINITY) throw std::runtime_error("decode empty LSE");
+            }
+        };
+        launch_paged(x,cache,cache,o,table,{len.ptr,2},n,true,{valid-1,0},std::nullopt,
+                     {l.ptr,{2,h,1}},st);
+        check(2);
+        ++passed;
+        tensor<T> q{a.ptr,{1,h,d}}, out{y.ptr,{1,h,d}};
+        launch_paged_varlen(q,cache,cache,out,{cq.ptr,3},table,{len.ptr,2},1,n,true,
+                            {valid-1,0},std::nullopt,{l.ptr,{h,1}},st);
+        check(1);
+        ++passed;
+        try { launch_paged(x,cache,cache,o,table,{len.ptr,2},pages*page+1); }
+        catch (const std::invalid_argument&) { ++rejected; continue; }
+        throw std::runtime_error("accepted undersized decode table");
+    }
+}
 } // namespace
 
 int main() try {
@@ -343,6 +393,8 @@ int main() try {
     windows<half>(st);
     paged_attention<bf16>(st);
     paged_attention<half>(st);
+    decode_attention<bf16>(st);
+    decode_attention<half>(st);
     HK_CHECK(hipStreamDestroy(st));
     std::cout<<"PASS ops="<<passed<<" rejected="<<rejected<<"\n";
     return 0;

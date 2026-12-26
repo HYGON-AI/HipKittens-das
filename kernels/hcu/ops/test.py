@@ -356,6 +356,66 @@ def reject_attention(dtype, cross):
     return len(tests)
 
 
+def decode_attention(dtype):
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    for p, d, n in [(1, 32, 2051), (8, 128, 2079), (17, 256, 1031),
+                    (16, 64, 64), (16, 64, 128), (16, 64, 129), (16, 128, 63), (16, 256, 129)]:
+        pages = (n+p-1)//p
+        width = min(n-1, 1025)
+        for pad in (24, 17):
+            q = sample((2, 1, 4, d), dtype, pad).zero_()
+            cache = sample((pages+1, p, 1, d), dtype, pad).fill_(math.nan)
+            cache.view(-1, d)[:n-width].fill_(-50)
+            cache.view(-1, d)[n-width:n].fill_(1)
+            if p == 1:
+                cache = cache.squeeze(1)
+            ids = ints([list(range(pages)), [-1]*pages])
+            lens = ints([n, 0])
+            y = Guard(q.shape, dtype, pad)
+            gold = torch.zeros_like(q)
+            gold[0].fill_(1)
+            ls = torch.empty((2, 4, 1), device="cuda")
+            args = (q, cache, cache, y.value, ids, lens, n)
+            for _ in range(10):
+                y.value.fill_(math.nan)
+                ls.fill_(math.nan)
+                paged(*args, causal=True, lse=ls, window_left=width-1)
+                y.check(gold, exact=True)
+                assert (ls[0]-math.log(width)).abs().max() < 3e-4 and ls[1].isneginf().all()
+            packed_pages(q[0], cache, cache, y.value[0], ints([0, 1, 1]), ids, lens, 1, n,
+                         causal=True, lse=ls[0], window_left=width-1)
+            y.check(gold, exact=True)
+            for bad, error in [(True, TypeError), (p*pages+1, ValueError)]:
+                try:
+                    paged(*args[:-1], bad)
+                except error:
+                    y.check(gold, exact=True)
+                else:
+                    raise AssertionError("invalid decode bound accepted")
+    print("PASS decode", dtype, "masked KV, dense and packed")
+
+
+def import_order():
+    import subprocess
+    import sys
+
+    check = """
+q = torch.zeros((1, 1, 2, 32), dtype=torch.float16, device='cuda')
+x = q[:, :, :1].contiguous()
+t = torch.zeros((1, 1), device='cuda', dtype=torch.int32)
+fn = tk_ops.dispatch_attention_paged
+del tk_ops._handles
+fn(q, x, x, torch.empty_like(q), t, t[0]+1, 1)
+torch.cuda.synchronize()
+"""
+    for init in ("import tk_ops, sys\nassert 'torch' not in sys.modules\nimport torch",
+                 "import torch, tk_ops"):
+        subprocess.run([sys.executable, "-c", init + check], check=True)
+    print("PASS import order and interpreter shutdown")
+
+
 def paged_attention(dtype, cross):
     def ints(a):
         return torch.tensor(a, device="cuda", dtype=torch.int32)
@@ -496,12 +556,14 @@ def streams(cross):
 
 
 if __name__ == "__main__":
+    import_order()
     torch.manual_seed(17)
     torch.cuda.set_device(0)
     multi = torch.cuda.device_count() >= 2
     for dt in (torch.float16, torch.bfloat16):
         windows(dt, multi)
         paged_attention(dt, multi)
+        decode_attention(dt)
         print("PASS long attention", dt, long_attention(dt))
         repeat(dt)
         print("PASS attention", dt, sum(attentions(dt, p) for p in (24, 17)),

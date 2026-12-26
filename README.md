@@ -196,7 +196,8 @@ tk_ops.dispatch_attention_paged_varlen(q_flat, k_cache, v_cache, out_flat, cu_se
 - 两个入口的可选参数均为 `causal=False, scale=None, lse=None, *, window_left=-1, window_right=-1`。稠密 Q/O 为 `[B,Nq,H,D]`，LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`。打包 Q/O 为 `[Tq,H,D]`，LSE 为 `[H,Tq]`，查询前缀沿用变长契约。查询总数、查询及键长度上界均不超过 `2^28`。
 - K/V 同形连续 `[num_blocks,P,Hkv,D]`，也可直接传连续 `[num_tokens,Hkv,D]`（P=1）。页表是同卡 int32 `[B,cols]`，允许行跨距 ≥ cols 的列连续切片。连续同卡 int32 `seqlens_k[B]` 给出每行有效键数，须在 `[0,max_seqlen_k]` 内。要求 `cols ≥ ceil(max_seqlen_k/P)`，有效页号从 0 开始且小于 num_blocks，未用槽可填 -1。上界为 0 时允许空页池和零列表。
 - C++ 在 [paged.cuh](kernels/hcu/attn/paged.cuh) 提供 `hk_ops::attention::launch_paged` 和 `launch_paged_varlen`。必选参数顺序同上，可选尾参为 `causal, win, scale, lse, stream`。K/V 传张量或 `cache_view<T>`，页表传 `table_view{ptr,B,cols,pitch}`（元素单位），长度传 `lengths_view{ptr,B}`。
-- 对短稠密查询（Nq ≤ 4），按有效跨度、并行度和容量选择 Split-KV，按固定分片顺序归并 FP32 输出和 LSE。独立事件池每卡最多缓存 4 个 4 MiB 槽，争用时可临时异步分配。图捕获期间自动走单核，舍入可与分片路径不同。
+- [子波前流式核](kernels/hcu/attn/decode.cuh) 覆盖短稠密查询（Nq ≤ 4）和打包单 token 解码（max_seqlen_q = 1）的小页、非对齐及长核不准入路径。对齐大页按查询长度、头比与并行度选择流式核或分页长核。
+- 短稠密查询的 D=32/64/128/256 均支持 Split-KV，按有效跨度、并行度和容量选择分片数，按固定分片顺序归并 FP32 输出和 LSE。独立事件池每卡最多缓存 4 个 4 MiB 槽，争用时可临时异步分配。图捕获期间自动走单核，舍入可与分片路径不同。
 
 ## Wave64 寄存器与共享向量
 
