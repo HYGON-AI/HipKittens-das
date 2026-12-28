@@ -3,40 +3,21 @@
 
 #pragma once
 #include "matrix.cuh"
+#include "workspace.cuh"
 #include <optional>
-#include <utility>
 
 namespace hk_mla {
 namespace detail {
-inline hk_gemm::detail::Slot split_pool[16][4];
-using lease=hk_gemm::detail::PoolLease<split_pool>;
+inline size_t slice_bytes(const args& p) {
+    return size_t(p.active_tq)*p.h*513*sizeof(float);
+}
 
-class workspace {
-    std::optional<lease> slot;
-    void* extra=nullptr;
-    hipStream_t stream;
-public:
-    workspace(args& p,hipStream_t st):stream(st) {
-        if (p.splits==1) return;
-        size_t bytes=size_t(p.tq)*p.h*513*p.splits*sizeof(float);
-        if (bytes<=hk_gemm::detail::max_partials*hk_gemm::detail::partial_bytes) {
-            slot.emplace(stream,hk_gemm::detail::max_partials);
-            p.part=reinterpret_cast<float*>(slot->data());
-        } else {
-            HK_CHECK(hipMallocAsync(&extra,bytes,stream));
-            p.part=static_cast<float*>(extra);
-        }
-    }
-    void release() {
-        if (slot) slot->release();
-        if (extra) HK_CHECK(hipFreeAsync(std::exchange(extra,nullptr),stream));
-        return;
-    }
-    ~workspace() { if (extra) (void)hipFreeAsync(extra,stream); }
-};
+inline int bounded_splits(const args& p,int desired) {
+    return std::max(1,std::min(desired,int(slot_bytes/slice_bytes(p))));
+}
 
 inline int blocks(const args& p,int m) {
-    int64_t n=p.cq ? int64_t(p.tq)*p.h/m+p.b : int64_t(p.b)*(1+(p.nq*p.h-1)/m);
+    int64_t n=p.cq ? int64_t(p.active_tq)*p.h/m+p.b : int64_t(p.b)*(1+(p.nq*p.h-1)/m);
     require(n<=INT_MAX,"grid overflow");
     return int(n);
 }
@@ -59,7 +40,16 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
         int target=1+(2*cu-1)/n;
         p.splits=std::max(1,std::min({64,target,p.nk/(m==4 ? 32 : 128)}));
     }
-    workspace mem(p,opt.stream);
+    p.splits=bounded_splits(p,p.splits);
+    std::optional<split_lease> mem;
+    if (p.splits>1) {
+        mem.emplace(opt.stream,slice_bytes(p)*p.splits);
+        p.part=mem->data();
+        // Packed segments may return before writing. A missing LSE fences off
+        // the corresponding vector without clearing the much larger payload.
+        if (p.cq) HK_CHECK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(p.part),
+            0xff800000u,size_t(p.active_tq)*p.h*p.splits,opt.stream));
+    }
     dim3 grid(n,p.splits);
     if (m==4) stream_forward<4><<<grid,64,0,opt.stream>>>(p);
 #ifdef KITTENS_GFX938
@@ -72,10 +62,10 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
     else matrix<half>(p,grid,m,opt.stream);
     HK_CHECK(hipGetLastError());
     if (p.splits>1) {
-        join_parts<512><<<p.h*p.tq,512,0,opt.stream>>>(p);
+        join_parts<512><<<p.h*p.active_tq,512,0,opt.stream>>>(p);
         HK_CHECK(hipGetLastError());
     }
-    mem.release();
+    if (mem) mem->release();
     return;
 }
 } // namespace detail

@@ -8,7 +8,10 @@ namespace hk_mla::detail {
 using byte=unsigned char;
 using F4=arch::f32x4;
 
-__device__ inline float exp2_fast(float x) { return __builtin_amdgcn_exp2f(x); }
+__device__ inline float exp2_fast(float x) {
+    // The native exponential flushes subnormal results to zero.
+    return x<-126.f ? __builtin_amdgcn_exp2f(x+64.f)*0x1p-64f : __builtin_amdgcn_exp2f(x);
+}
 
 __device__ inline F4 unpack(unsigned word,int format) {
 #ifdef KITTENS_GFX938
@@ -61,10 +64,10 @@ __device__ inline void output(const args& p,int row,int d,float y,float z) {
 __device__ inline void finish(const args& p,int row,int d,float y,float z) {
     if (p.splits==1) output(p,row,d,y,z);
     else {
-        const size_t n=size_t(p.h)*p.tq;
-        auto dst=p.part+blockIdx.y*n*513;
-        dst[size_t(row)*512+d]=y;
-        if (!d) dst[n*512+row]=z;
+        const size_t n=size_t(p.h)*p.active_tq;
+        size_t entry=blockIdx.y*n+row;
+        p.part[n*p.splits+entry*512+d]=y;
+        if (!d) p.part[entry]=z;
     }
     return;
 }
@@ -73,16 +76,20 @@ __device__ inline void finish(const args& p,int row,int d,float y,float z) {
 template<int D>
 __global__ __launch_bounds__(D) void join_parts(args p) {
     int row=blockIdx.x, d=threadIdx.x;
-    size_t n=size_t(p.h)*p.tq;
+    if (p.cq) {
+        int end_q=__builtin_amdgcn_readfirstlane(p.cq[p.b]);
+        if (unsigned(end_q)>unsigned(p.active_tq) || row>=end_q*p.h) return;
+    }
+    size_t n=size_t(p.h)*p.active_tq;
     float sum=0.f,den=0.f,top=-INFINITY;
     for (int s=0;s<p.splits;++s) {
-        const float* part=p.part+size_t(s)*n*(D+1);
-        float z=part[n*D+row];
+        size_t entry=size_t(s)*n+row;
+        float z=p.part[entry];
         if (z==-INFINITY) continue;
         float m=__builtin_fmaxf(z,top);
         float a=exp2_fast((top-m)*1.4426950408889634f);
         float w=exp2_fast((z-m)*1.4426950408889634f);
-        sum=sum*a+w*part[size_t(row)*D+d];
+        sum=sum*a+w*p.part[n*p.splits+entry*D+d];
         den=den*a+w;
         top=m;
     }
@@ -141,7 +148,7 @@ __global__ __launch_bounds__(64) void stream_forward(args p) {
 #pragma unroll
             for (int i=0;i<4;++i) z+=q[j][0][i]*a[i]+q[j][1][i]*b[i];
             z=dot_sum(z)*scale[j];
-            if (t>=low[j] && t<high[j]) {
+            if (t>=low[j] && t<high[j] && z!=-INFINITY) {
                 float m=__builtin_fmaxf(top[j],z);
                 float u=exp2_fast((top[j]-m)*1.4426950408889634f);
                 float w=exp2_fast((z-m)*1.4426950408889634f);

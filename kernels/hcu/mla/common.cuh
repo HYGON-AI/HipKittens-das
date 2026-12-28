@@ -3,8 +3,9 @@
 
 #pragma once
 #include "kittens.cuh"
-#include "../gemm/shared/workspace.cuh"
 #include <algorithm>
+#include <atomic>
+#include <stdexcept>
 #include <array>
 #include <climits>
 #include <cmath>
@@ -124,7 +125,7 @@ struct args {
     const int *cq,*ck,*table,*length;
     const float *sq,*sk,*sv,*so;
     float *lse,*part;
-    int b,h,nq,nk,tq,tk,page,pages,pitch,iq,io,fq,fk,fo,splits;
+    int b,h,nq,nk,tq,active_tq,tk,page,pages,pitch,iq,io,fq,fk,fo,splits;
     int64_t lo,hi;
     float scale;
 };
@@ -147,7 +148,9 @@ inline args prepare(storage q,storage k,storage o,int fq,int fk,int fo,
     p.nq=packed ? idx.max_q : q.d[1];
     require(p.b>0 && p.nq>0 && (!packed || cq.matches({p.b+1})),"invalid query prefix or bound");
     int64_t total=packed ? q.d[0] : int64_t(p.b)*p.nq;
-    require(total<=INT_MAX/p.h && total<=int64_t(p.b)*p.nq,"query grid too large");
+    const int64_t active=packed ? std::min(total,int64_t(p.b)*p.nq) : total;
+    require(total<=INT_MAX && active<=INT_MAX/p.h,"query grid too large");
+    p.active_tq=int(active);
     p.tq=int(total);
     p.cq=static_cast<int*>(cq.ptr);
     p.ck=static_cast<int*>(ck.ptr);
@@ -163,7 +166,7 @@ inline args prepare(storage q,storage k,storage o,int fq,int fk,int fo,
     } else if (packed) {
         p.tk=k.d[0]; p.nk=idx.max_k;
         require((k.matches({p.tk,576}) || k.matches({p.tk,1,576})) &&
-                ck.matches({p.b+1}) && p.nk>=0 && p.tk<=int64_t(p.b)*p.nk,
+                ck.matches({p.b+1}) && p.nk>=0,
                 "invalid packed KV or prefix");
     } else {
         p.nk=k.d[1];
@@ -218,17 +221,19 @@ struct sequence {
         int pos=blockIdx.x,b=0,qs=0,nq=p.nq,tile=0;
         auto scalar=[](const int* x) { return int(__builtin_amdgcn_readfirstlane(*x)); };
         if (p.cq) {
+            int limit=scalar(p.cq+p.b);
+            if (unsigned(limit)>unsigned(p.active_tq) || !limit) return false;
             int high=p.b;
             while (high-b>1) {
                 int mid=b+(high-b)/2;
                 int x=scalar(p.cq+mid);
-                if (unsigned(x)>unsigned(p.tq)) return false;
+                if (unsigned(x)>unsigned(limit)) return false;
                 if (int64_t(x)*p.h/M+mid<=pos) b=mid;
                 else high=mid;
             }
             qs=scalar(p.cq+b);
             int qe=scalar(p.cq+b+1);
-            if (qs<0 || qe<=qs || qe>p.tq || qe-qs>p.nq || (!b && qs)) return false;
+            if (qs<0 || qe<=qs || qe>limit || qe-qs>p.nq || (!b && qs)) return false;
             nq=qe-qs; tile=pos-qs*p.h/M-b;
         } else {
             int per=1+(nq*p.h-1)/M;

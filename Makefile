@@ -4,7 +4,7 @@
 .DEFAULT_GOAL := all
 include make/hcu.mk
 MLA := kernels/hcu/mla
-MLA_HEADERS := $(wildcard $(MLA)/*.cuh) kernels/hcu/gemm/shared/workspace.cuh
+MLA_HEADERS := $(wildcard $(MLA)/*.cuh)
 standalone: $(OUT)/attn_mla
 python: $(OUT)/tk_mla.so
 $(OUT)/attn_mla: $(MLA)/standalone.cpp tests/common/test.hpp $(MLA_HEADERS) $(CONFIG) $(HEADERS)

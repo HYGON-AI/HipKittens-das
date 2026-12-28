@@ -180,7 +180,67 @@ def invalid():
                 raise AssertionError("FP8 accepted")
 
 
+def capacity(dtype, paged, cap, bound):
+    h, n = 16, 512
+    q = torch.zeros(cap, h, 576, dtype=dtype, device="cuda")
+    out = torch.empty(cap, h, 512, dtype=dtype, device="cuda")
+    lse = torch.empty(h, cap, dtype=torch.float32, device="cuda")
+    kv = torch.full((3, n, 576), 2., dtype=dtype, device="cuda")
+    prefix = ints([0, 1, 2])
+    if paged:
+        call = mla.dispatch_mla_paged_varlen
+        args = (q, kv, out, prefix, ints([[0], [1]]), ints([n, n]), bound, n)
+    else:
+        call = mla.dispatch_mla_varlen
+        args = (q, kv.flatten(0, 1), out, prefix, ints([0, n, 2*n]), bound, n)
+    # Fill the previous lease before shrinking the live prefix.
+    for counts in ([0, min(cap//2, bound), min(cap, 2*bound)], [0, 1, 2], [0, 0, 0]):
+        prefix.copy_(ints(counts))
+        out.fill_(-7)
+        lse.fill_(-9)
+        call(*args, lse=lse)
+        end = counts[-1]
+        assert (out[end:] == -7).all() and (lse[:, end:] == -9).all()
+        assert (out[:end] == 2).all()
+        torch.testing.assert_close(lse[:, :end], torch.full_like(lse[:, :end], math.log(n)))
+    # A skipped overlong segment must never expose stale partial vectors.
+    if cap == 6:
+        prefix.copy_(ints([0, 5, 6]))
+        call(*args, lse=lse)
+        assert (out[:5] == 0).all() and torch.isneginf(lse[:, :5]).all()
+        assert (out[5] == 2).all()
+    print("PASS capacity", dtype, paged, cap, bound)
+
+
+def extremes():
+    for h, n in ((1, 2), (16, 16), (32, 512)):
+        q = torch.zeros(1, 1, h, 576, device="cuda", dtype=BF)
+        q[..., 512] = 1024.
+        kv = torch.zeros(1, n, 576, device="cuda", dtype=BF)
+        y = torch.empty(1, 1, h, 512, dtype=BF, device="cuda")
+        lse = torch.empty(1, h, 1, device="cuda")
+        for scale in (90./1048576, 1.e34):
+            kv.zero_()
+            kv[..., 512] = -1024.
+            mla.dispatch_mla(q, kv, y, scale=scale, lse=lse)
+            assert (y == 0).all()
+            z = -90.+math.log(n) if scale < 1 else -math.inf
+            torch.testing.assert_close(lse, torch.full_like(lse, z), rtol=0, atol=2e-5)
+            kv[:, -1, 512] = 0.
+            kv[:, -1, :512] = 3.
+            mla.dispatch_mla(q, kv, y, scale=scale, lse=lse)
+            assert (y == 3).all() and (lse == 0).all()
+            mla.dispatch_mla(q, kv, y, scale=scale, causal=True, causal_offset=-1, lse=lse)
+            assert (y == 0).all() and lse.isneginf().all()
+    print("PASS extreme scores")
+
+
 def main():
+    extremes()
+    for dtype in (BF, FP):
+        for paged in (False, True):
+            capacity(dtype, paged, 4096, 1)
+            capacity(dtype, paged, 6, 4)
     torch.manual_seed(903)
     for t in (BF, FP):
         case("", 3, [3], [0], t)

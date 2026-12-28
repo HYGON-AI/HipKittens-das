@@ -83,7 +83,59 @@ void compressed() {
 #endif
 } // namespace
 
+namespace {
+template<class T> void capacity(int cap,int bound) {
+    constexpr int h=16,n=512;
+    buffer<T> q(vector<T>(size_t(cap)*h*576,T(0.f))),kv(vector<T>(3*n*576,T(2.f)));
+    buffer<int> cq(vector<int>{0,1,2}),ck(vector<int>{0,n,2*n});
+    buffer<int> pages(vector<int>{0,1}),lengths(vector<int>{n,n});
+    view<T> a{q.ptr,{cap,h,576}},b{kv.ptr,{3*n,576}},pool{kv.ptr,{3,n,576}};
+    view<int> pq{cq.ptr,{3}},pk{ck.ptr,{3}};
+    for (bool paged:{false,true}) {
+        buffer<T> out(vector<T>(size_t(cap)*h*512,T(-7.f)));
+        buffer<float> logs(vector<float>(cap*h,-9.f));
+        options opt;
+        opt.lse={logs.ptr,{h,cap}};
+        view<T> y{out.ptr,{cap,h,512}};
+        if (paged) launch_paged_varlen(a,pool,y,pq,{pages.ptr,{2,1}},
+                                      {lengths.ptr,{2}},bound,n,opt);
+        else launch_varlen(a,b,y,pq,pk,bound,n,opt);
+        test::finish();
+        auto result=out.read();
+        auto l=logs.read();
+        for (size_t i=0;i<result.size();++i)
+            if (float(result[i])!=(i<2*h*512 ? 2.f : -7.f)) throw std::runtime_error("output capacity");
+        for (int i=0;i<h*cap;++i)
+            if (!(std::abs(l[i]-(i%cap<2 ? std::log(float(n)) : -9.f))<=1.e-5f))
+                throw std::runtime_error("LSE capacity");
+    }
+}
+
+void extremes() {
+    vector<bf16> q(576,bf16(0.f)),kv(2*576,bf16(0.f));
+    q[512]=bf16(1024.f);
+    kv[512]=bf16(-1024.f);
+    kv[576]=bf16(3.f);
+    buffer<bf16> a(q),b(kv),o(512);
+    buffer<float> l(1);
+    for (float scale:{90.f/1048576.f,1.e34f}) for (int n:{1,2}) {
+        options opt;
+        opt.scale=scale;
+        opt.lse={l.ptr,{1,1,1}};
+        launch(view<bf16>{a.ptr,{1,1,1,576}},view<bf16>{b.ptr,{1,n,576}},
+               view<bf16>{o.ptr,{1,1,1,512}},opt);
+        test::finish();
+        float z=n==2 ? 0.f : scale>1 ? -INFINITY : -90.f;
+        if (float(o.read()[0])!=(n==2 ? 3.f : 0.f) || l.read()[0]!=z)
+            throw std::runtime_error("nonpositive score limit");
+    }
+}
+} // namespace
+
 int main() {
+    capacity<bf16>(4096,1);
+    capacity<half>(6,4);
+    extremes();
     check<bf16>(16,513,0);
     check<half>(32,257,0);
     check<bf16>(33,31,0);
