@@ -3,6 +3,7 @@
 
 #pragma once
 #include "kittens.cuh"
+#include <atomic>
 #include <climits>
 #include <string_view>
 
@@ -51,10 +52,18 @@ inline void validate(span out, std::initializer_list<span> inputs, hipStream_t s
         HK_CHECK(hipStreamGetDevice(stream,&owner));
         require(owner==device,"stream device mismatch");
     }
-    hipDeviceProp_t prop{};
-    HK_CHECK(hipGetDeviceProperties(&prop,device));
-    const std::string_view name=prop.gcnArchName;
-    require(name.substr(0,name.find(':'))==arch::target && prop.warpSize==64,"expected matching HCU architecture and wave64");
+    // The device ordinal is stable for the process. No storage or stream
+    // attributes are cached. Concurrent first use may repeat the query.
+    static std::atomic<int> checked[16]{};
+    const bool cacheable=unsigned(device)<16;
+    if (!cacheable || !checked[device].load(std::memory_order_relaxed)) {
+        hipDeviceProp_t prop{};
+        HK_CHECK(hipGetDeviceProperties(&prop,device));
+        const std::string_view name=prop.gcnArchName;
+        require(name.substr(0,name.find(':'))==arch::target && prop.warpSize==64,
+                "expected matching HCU architecture and wave64");
+        if (cacheable) checked[device].store(1,std::memory_order_relaxed);
+    }
     out.check_device(device);
     for (auto x : inputs) x.check_device(device);
     return;

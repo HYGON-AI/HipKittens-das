@@ -7,7 +7,6 @@ INT8 := kernels/hcu/gemm/int8fp32
 INT8_HEADERS := $(wildcard $(INT8)/*.cuh) $(wildcard kernels/hcu/gemm/shared/*.cuh)
 standalone: $(OUT)/gemm_int8
 python: $(OUT)/tk_int8.so
-all: $(OUT)/tk_int8.so
 $(OUT)/gemm_int8: $(INT8)/standalone.cpp tests/common/test.hpp $(INT8_HEADERS) $(CONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
 $(OUT)/tk_int8.so: $(INT8)/binding.cpp $(INT8_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
