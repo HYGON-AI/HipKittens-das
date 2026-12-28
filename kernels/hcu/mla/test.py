@@ -253,6 +253,10 @@ def main():
         case("_paged_varlen", 16, [1, 5], [11, 3], t, page=8, left=4, right=1, graph=True)
         for p, h in [(1, 1), (1, 64), (8, 4), (17, 8), (64, 128)]:
             case("_paged", h, [1, 1], [257, 0], t, page=p, squeeze=True, bad=h == 8)
+        case("_paged", 32, [1, 1], [513, 0], t, page=64, bad=True, causal=True)
+        case("_paged", 65, [1], [4113], t, page=1, graph=True)
+        case("_paged", 128, [1, 1], [4096, 87], t, page=64, bad=True)
+        case("_paged", 37, [1, 1], [259, 24], t, page=8, squeeze=True)
         case("_paged", 5, [3], [513], t, off=17, page=17, left=66, causal=True)
     if NEW:
         for qt in (BF, FP, E4, E5):
