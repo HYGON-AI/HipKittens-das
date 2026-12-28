@@ -3,9 +3,28 @@
 
 #pragma once
 #include "tests/common/test.hpp"
+#include "kernels/hcu/gemm/int8fp32/quant.cuh"
 
 namespace integer_tests {
 using namespace test;
+
+// Test the encoder directly. A normalized finite row cannot produce 127.5.
+__global__ void encode_halfway(const float* input,int8* output) {
+    if (laneid()<10) output[laneid()]=hk_int8::detail::encode<int8>(input[laneid()]);
+    return;
+}
+
+inline void rounding() {
+    vector<float> values{.5f,1.5f,2.5f,126.5f,127.5f,-.5f,-1.5f,-2.5f,-126.5f,-127.5f};
+    const vector<int8> expected{0,2,2,126,127,0,-2,-2,-126,-127};
+    buffer<float> input(values);
+    buffer<int8> out(values.size());
+    encode_halfway<<<1,64>>>(input.ptr,out.ptr);
+    finish();
+    if (out.read()!=expected) throw std::runtime_error("INT8 round-to-even or saturation");
+    return;
+}
+
 template<class T>
 __global__ void products(view<T> a, view<T> b, view<int32> c, view<int32> out) {
     rt<T,16,64> x, y;

@@ -100,18 +100,20 @@ def wrap():
     print("PASS wrap, cancellation and integer Split-K")
 
 
-def activations(dtype, target, k, mode):
+def activations(dtype, target, k, mode, pad=17):
     m = 7
-    x, gx = guarded(m, k, dtype)
+    x, gx = guarded(m, k, dtype, pad)
     x.normal_()
     x[0].zero_()
     x[1].fill_(1e-20)
     x[2, :3] = torch.tensor([float("nan"), float("inf"), -float("inf")])
     x[3, 0] = torch.finfo(dtype).max
     x[4, :5] = torch.tensor([127., 0.5, 1.5, -2.5, -3.5])
+    tiny = torch.finfo(dtype).tiny * torch.finfo(dtype).eps
+    x[5, :5] = torch.tensor([tiny, -tiny, -126.5, 126.5, 127.])
     g = k if mode == "T" else 128
     kg = (k+g-1)//g
-    y, gy = guarded(m, k, target)
+    y, gy = guarded(m, k, target, pad)
     s, gs = guarded(kg, m, torch.float32) if mode == "F" else guarded(m, kg, torch.float32)
     if mode == "F":
         s = s.T
@@ -148,6 +150,7 @@ def negative():
     reject(mm, a, a, y, s.half(), s.T)
     reject(mm, a, a, y, s, s)
     reject(mm, a, a, y, y[0], s.T)
+    reject(quant, a.half(), a, s.flatten())
     reject(quant, a.float(), a, s)
     reject(quant, a.half(), a, a.view(torch.float32)[0].view(32, 1))
     reject(quant, a.half(), a, s, group_k=64)
@@ -187,10 +190,12 @@ def graph():
 
 
 if __name__ == "__main__":
+    # Both bound functions retain the capsule even before lazy initialization.
+    del op._handles
     torch.manual_seed(876)
     with torch.cuda.stream(torch.cuda.Stream()):
         for shape in [(1, 1, 1), (65, 131, 257), (64, 128, 64), (64, 64, 4096),
-                      (1024, 1024, 128, 0), (2048, 2048, 64, 0), (1024, 1024, 64, 17)]:
+                      (1024, 1024, 128, 0), (1024, 1024, 64, 0), (2048, 2048, 64, 0), (1024, 1024, 64, 17)]:
             gemm(*shape)
         wrap()
         negative()
@@ -199,6 +204,9 @@ if __name__ == "__main__":
                 for width in (5, 127, 128, 129, 4097):
                     for how in "TCF":
                         activations(dt, dst, width, how)
+                for width in (128, 256, 512, 768, 1024, 1536, 2048, 4096, 4104, 8192):
+                    for how in "TCF":
+                        activations(dt, dst, width, how, 0)
                 print("PASS quant", dt, dst)
         graph()
     torch.cuda.synchronize()

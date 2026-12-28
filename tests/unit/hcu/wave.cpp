@@ -1712,6 +1712,7 @@ void check() {
 #endif
 
 int main() try {
+    integer_tests::rounding();
     integer_tests::check<int8>();
     integer_tests::check<uint8>();
     integer_tests::check<int32>();
@@ -1719,7 +1720,7 @@ int main() try {
     if (cv::convert(2.5f)!=2 || cv::convert(-3.5f)!=-4 || cv::convert(NAN)!=0 ||
         cv::convert(INFINITY)!=127 || cv::convert(-INFINITY)!=-128)
         throw std::runtime_error("integer rounding");
-    std::cout<<"PASS integer MMA=8 panel=3 layout=3 vector=3\n";
+    std::cout<<"PASS integer rounding=10 MMA=8 panel=3 layout=3 vector=3\n";
 #ifdef KITTENS_GFX938
     fp8_tests::check<fp8e4m3>();
     fp8_tests::check<bf8>();
