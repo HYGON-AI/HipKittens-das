@@ -47,11 +47,25 @@ template<class T> __device__ inline unsigned pack(float lo,float hi) {
 #endif
 }
 
-// A wave issues four contiguous 256 B latent spans per 16 B vector
-// instruction. Every lane contributes four adjacent rotary elements.
-template<class T> struct batch {
-    packet latent[4];
-    duplet rotary;
+template<class T> __device__ inline duplet expand(unsigned x,int fmt) {
+    auto a=unpack(x,fmt);
+    return duplet{pack<T>(a[0],a[1]),pack<T>(a[2],a[3])};
+}
+
+template<class T> __device__ inline packet expand8(const void* data,size_t pos,int fmt) {
+    duplet x;
+    __builtin_memcpy(&x,static_cast<const byte*>(data)+pos,8);
+    return std::bit_cast<packet>(__builtin_shufflevector(expand<T>(x[0],fmt),expand<T>(x[1],fmt),0,1,2,3));
+}
+
+// Each wave fetches four contiguous 256 B spans (128 B for FP8) per
+// vector instruction. Keep FP8 packed until the next iteration so the
+// expansion does not force a wait before the current matrix products.
+template<class T,bool Compressed> struct batch {
+    using block=std::conditional_t<Compressed,duplet,packet>;
+    using tail=std::conditional_t<Compressed,unsigned,duplet>;
+    block latent[4];
+    tail rotary;
     unsigned valid;
 
     __device__ void fetch(const args& p,int rows,int wave,int l) {
@@ -61,15 +75,21 @@ template<class T> struct batch {
 #pragma unroll
         for (int i=0;i<4;++i) {
             int row=locate(4*i+l/16);
-            latent[i]=row<0 ? packet{} : wide(ptr+size_t(row)*576+wave*128+8*(l%16));
+            size_t pos=size_t(row)*576+wave*128+8*(l%16);
+            if constexpr (Compressed) {
+                if (row<0) latent[i]={};
+                else __builtin_memcpy(&latent[i],static_cast<const byte*>(p.kv)+pos,8);
+            } else latent[i]=row<0 ? packet{} : wide(ptr+pos);
         }
         int row=locate(wave*4+l/16);
         if (row<0) rotary={};
-        else __builtin_memcpy(&rotary,ptr+size_t(row)*576+512+4*(l%16),8);
+        else if constexpr (Compressed) {
+            __builtin_memcpy(&rotary,static_cast<const byte*>(p.kv)+size_t(row)*576+512+4*(l%16),4);
+        } else __builtin_memcpy(&rotary,ptr+size_t(row)*576+512+4*(l%16),8);
         return;
     }
 
-    __device__ void stage(packet* sm,duplet* pe,int wave,int l) const {
+    __device__ void stage(packet* sm,duplet* pe,int wave,int l,int fmt) const {
         // Rematerialize the scatter offsets instead of keeping them live
         // across the matrix products and the next global prefetch.
         asm volatile("" : "+v"(l));
@@ -77,10 +97,16 @@ template<class T> struct batch {
 #pragma unroll
         for (int i=0;i<4;++i) {
             int t=4*i+l/16;
-            sm[256*wave+64*g+(swizzle(t,l%4)^(g&1))]=latent[i];
+            auto& dst=sm[256*wave+64*g+(swizzle(t,l%4)^(g&1))];
+            if constexpr (Compressed) {
+                duplet a=expand<T>(latent[i][0],fmt),b=expand<T>(latent[i][1],fmt);
+                dst=std::bit_cast<packet>(__builtin_shufflevector(a,b,0,1,2,3));
+            } else dst=latent[i];
         }
         int t=wave*4+l/16;
-        pe[t*16+((l%16)^t)]=rotary;
+        auto& dst=pe[t*16+((l%16)^t)];
+        if constexpr (Compressed) dst=expand<T>(rotary,fmt);
+        else dst=rotary;
         return;
     }
 };
@@ -133,20 +159,30 @@ __device__ inline duplet probabilities(F4 v,unsigned mask,float scale,
 
 // Four waves split 512+64 columns. Each tile holds one or two groups of
 // 16 heads. With two groups, waves 0 and 1 each own one online softmax.
-template<class T,int I>
-__global__ __launch_bounds__(256,2/I) void forward(args p) {
+template<class T,int I,bool General=false,bool Compressed=false>
+__global__ __launch_bounds__(256,General ? 1 : 2/I) void forward(args p) {
     static_assert(I==1 || I==2);
+    static_assert(!Compressed || General);
     constexpr int M=16*I;
     int w=__builtin_amdgcn_readfirstlane(threadIdx.x/64);
     int l=laneid(),r=l%16,u=l/16;
-    int per=1+(p.h-1)/M,b=blockIdx.x/per,head=(blockIdx.x%per)*M;
-    int n=__builtin_amdgcn_readfirstlane(p.length[b]);
-    if (unsigned(n)>unsigned(p.nk)) n=0;
-    int chunks=n ? 1+(n-1)/16 : 0;
+    sequence seq;
+    int start=0,n=0;
+    if constexpr (General) {
+        if (!seq.init<M>(p)) return;
+        seq.range<16>(p,start,n);
+    } else {
+        int per=1+(p.h-1)/M,b=blockIdx.x/per,head=(blockIdx.x%per)*M;
+        seq.base=b*p.h+head;
+        seq.count=min(M,p.h-head);
+        n=__builtin_amdgcn_readfirstlane(p.length[b]);
+        if (unsigned(n)>unsigned(p.nk)) n=0;
+        seq.table=p.table+size_t(b)*p.pitch;
+    }
+    int chunks=n>start ? 1+(n-start-1)/16 : 0;
     int part=blockIdx.y;
-    int first=int(int64_t(chunks)*part/p.splits);
-    int last=int(int64_t(chunks)*(part+1)/p.splits);
-    auto table=p.table+size_t(b)*p.pitch;
+    int first=General ? 0 : int(int64_t(chunks)*part/p.splits);
+    int last=General ? chunks : int(int64_t(chunks)*(part+1)/p.splits);
     __shared__ packet sm[1024];
     __shared__ duplet pe[256];
     __shared__ F4 partial[I][I==2 ? 3 : 4][64];
@@ -154,21 +190,21 @@ __global__ __launch_bounds__(256,2/I) void forward(args p) {
     // An XOR rotates the local head order. Wave i keeps its own dot
     // product in registers and reads three peer products from LDS.
     auto index=[&](int i) { return i^(w&(I-1)); };
-    auto qptr=[&](int i) {
-        int row=b*p.h+min(head+index(i)*16+r,p.h-1);
-        return static_cast<const T*>(p.q)+size_t(row)*576;
-    };
+    int low[I],high[I];
+    float scale[I];
     packet q[I][4];
     rt_base<T,row_l> rope[I];
     accumulator o[I][8]{};
     float top[I],den[I]{};
-    batch<T> next;
+    batch<T,Compressed> next;
     auto get=[&](int step) {
         if (step>=last) return -1;
         int token=step*16+r;
-        return table[min(token,n-1)>>p.shift];
+        if constexpr (General) return token<n-start ? int(seq.address(p,start+token)) : -1;
+        return seq.table[min(token,n-1)>>p.shift];
     };
     auto resolve=[&](int id,int step) {
+        if constexpr (General) return id;
         int token=step*16+r;
         return token<n && unsigned(id)<unsigned(p.pages)
             ? int((unsigned(id)<<p.shift)+unsigned(token&(p.page-1))) : -1;
@@ -178,14 +214,32 @@ __global__ __launch_bounds__(256,2/I) void forward(args p) {
 #pragma unroll
     for (int i=0;i<I;++i) {
         top[i]=-INFINITY;
+        int row=seq.base+min(index(i)*16+r,seq.count-1);
+        if constexpr (General) {
+            low[i]=seq.clip(seq.lo+row/p.h)-start;
+            high[i]=seq.clip(seq.hi+row/p.h)-start;
+        }
+        scale[i]=p.scale;
+        if constexpr (Compressed) scale[i]*=*p.sk*(p.sq ? p.sq[(row%p.h)*p.iq] : 1.f);
+        size_t pos=size_t(row)*576;
+        if (Compressed && p.fq>=2) {
 #pragma unroll
-        for (int d=0;d<4;++d) q[i][d]=wide(qptr(i)+128*w+32*d+8*u);
-        rope[i]=narrow(qptr(i)+512+16*w+4*u);
+            for (int d=0;d<4;++d) q[i][d]=expand8<T>(p.q,pos+128*w+32*d+8*u,p.fq);
+            unsigned x;
+            __builtin_memcpy(&x,static_cast<const byte*>(p.q)+pos+512+16*w+4*u,4);
+            duplet a=expand<T>(x,p.fq);
+            __builtin_memcpy(rope[i].data,&a,8);
+        } else {
+            auto src=static_cast<const T*>(p.q)+pos;
+#pragma unroll
+            for (int d=0;d<4;++d) q[i][d]=wide(src+128*w+32*d+8*u);
+            rope[i]=narrow(src+512+16*w+4*u);
+        }
     }
 #pragma unroll 1
     for (int step=first;step<last;++step) {
         unsigned mask=next.valid;
-        next.stage(sm,pe,w,l);
+        next.stage(sm,pe,w,l,p.fk);
         __syncthreads();
         // Overlap the following panel and the next page lookup with MMAC.
         if (step+1<last) next.fetch(p,resolve(look,step+1),w,l);
@@ -228,7 +282,12 @@ __global__ __launch_bounds__(256,2/I) void forward(args p) {
             F4 v=dots[0];
             if constexpr (I==1) v=s[3][l];
             v=(v+s[0][l])+(s[1][l]+s[2][l]);
-            pr[0]=probabilities<T>(v,mask,p.scale,top[0],den[0],mul[0]);
+            if constexpr (General) {
+                int a=min(16,max(0,low[0]-16*step));
+                int b=min(16,max(0,high[0]-16*step));
+                mask&=((1u<<b)-1)&~((1u<<a)-1);
+            }
+            pr[0]=probabilities<T>(v,mask,scale[0],top[0],den[0],mul[0]);
             if constexpr (I==2) {
                 s[0][l]=F4{__uint_as_float(pr[0][0]),__uint_as_float(pr[0][1]),mul[0],den[0]};
                 published[index(0)][l]=top[0];
@@ -274,18 +333,18 @@ __global__ __launch_bounds__(256,2/I) void forward(args p) {
     for (int i=0;i<I;++i) {
         float sum=den[i]+arch::from_lane(den[i],l^16);
         sum+=arch::from_lane(sum,l^32);
-        float inv=sum ? 1.f/sum : 0.f;
+        float inv=sum ? (Compressed ? *p.sv : 1.f)/sum : 0.f;
         float z=sum ? top[i]+logf(sum) : -INFINITY;
         int lane=l;
         asm volatile("" : "+v"(lane));
-        int h=head+index(i)*16+lane%16;
-        if (h<p.h) {
-            int row=b*p.h+h;
+        int h=index(i)*16+lane%16;
+        if (h<seq.count) {
+            int row=seq.base+h;
             size_t nrows=size_t(p.active_tq)*p.h;
             size_t pos=blockIdx.y*nrows+row;
             if (!w && lane<16) {
                 if (p.splits>1) p.part[pos]=z;
-                else if (p.lse) p.lse[row]=z;
+                else if (p.lse) p.lse[General ? lse_index(p,row) : size_t(row)]=z;
             }
 #pragma unroll
             for (int d=0;d<4;++d)
@@ -298,8 +357,10 @@ __global__ __launch_bounds__(256,2/I) void forward(args p) {
                         float2 xy{a,bval};
                         __builtin_memcpy(p.part+nrows*p.splits+pos*512+col,&xy,8);
                     } else {
-                        unsigned xy=pack<T>(a,bval);
-                        __builtin_memcpy(static_cast<T*>(p.o)+size_t(row)*512+col,&xy,4);
+                        unsigned xy;
+                        if constexpr (Compressed) xy=p.fo ? pack<half>(a,bval) : pack<bf16>(a,bval);
+                        else xy=pack<T>(a,bval);
+                        __builtin_memcpy(static_cast<byte*>(p.o)+size_t(row)*1024+2*col,&xy,4);
                     }
                 }
         }

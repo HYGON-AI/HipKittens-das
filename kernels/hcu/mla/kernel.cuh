@@ -35,16 +35,17 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
     HK_CHECK(hipStreamIsCapturing(opt.stream,&status));
     bool aligned=(uintptr_t(p.q)|uintptr_t(p.kv)|uintptr_t(p.o))%8==0;
     int m=(!aligned || p.nk<=8 || (p.h<8 && p.nq==1)) ? 4 : p.h>=32 ? 32 : 16;
-    bool fast=m!=4 && !p.cq && p.page && p.nq==1 && opt.window_left<0 &&
-              p.shift>=0 && p.pages<=INT_MAX/p.page && fq==fk && fk==fo && fq<2 &&
-              (uintptr_t(p.q)|uintptr_t(p.kv)|uintptr_t(p.o))%16==0;
+    bool tile=fo<2 && m!=4 && (uintptr_t(p.q)|uintptr_t(p.kv))%16==0 &&
+              (p.page ? p.pages<=INT_MAX/p.page : p.ck || int64_t(p.b)*p.nk<=INT_MAX);
+    bool single=tile && !p.cq && p.page && p.nq==1 && opt.window_left<0;
+    bool fast=single && p.shift>=0 && fq==fk && fk==fo && uintptr_t(p.o)%16==0;
     int n=blocks(p,m);
-    if (fast && m==32 && int64_t(n)*std::clamp(p.nk/64,1,64)<cu) {
+    if (single && m==32 && int64_t(n)*std::clamp(p.nk/64,1,64)<cu) {
         m=16;
         n=blocks(p,m);
     }
     if (status==hipStreamCaptureStatusNone && n<2*cu) {
-        if (fast) {
+        if (single) {
             // Whole rounds of blocks avoid an almost empty final round.
             // The scan shrinks as 1/s, while the ordered join grows as s.
             int target=(m==16 ? 2 : 1)*(cu/n);
@@ -60,10 +61,6 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
     if (p.splits>1) {
         mem.emplace(opt.stream,slice_bytes(p)*p.splits);
         p.part=mem->data();
-        // Packed segments may return before writing. A missing LSE fences off
-        // the corresponding vector without clearing the much larger payload.
-        if (p.cq) HK_CHECK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(p.part),
-            0xff800000u,size_t(p.active_tq)*p.h*p.splits,opt.stream));
     }
     dim3 grid(n,p.splits);
     if (fast) {
@@ -74,6 +71,19 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
             if (m==16) decode::forward<half,1><<<grid,256,0,opt.stream>>>(p);
             else decode::forward<half,2><<<grid,256,0,opt.stream>>>(p);
         }
+    } else if (tile) {
+        auto tiled=[&]<class T,bool FP8=false>() {
+            if (m==16) decode::forward<T,1,true,FP8><<<grid,256,0,opt.stream>>>(p);
+            else decode::forward<T,2,true,FP8><<<grid,256,0,opt.stream>>>(p);
+        };
+#ifdef KITTENS_GFX938
+        if (fk>=2) {
+            if (!fq) tiled.template operator()<bf16,true>();
+            else tiled.template operator()<half,true>();
+        } else
+#endif
+        if (!fq) tiled.template operator()<bf16>();
+        else tiled.template operator()<half>();
     } else if (m==4) stream_forward<4><<<grid,64,0,opt.stream>>>(p);
 #ifdef KITTENS_GFX938
     else if (fq>=2) {

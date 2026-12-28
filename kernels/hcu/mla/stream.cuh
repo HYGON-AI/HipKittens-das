@@ -79,6 +79,25 @@ __global__ __launch_bounds__(D) void join_parts(args p) {
     if (p.cq) {
         int end_q=__builtin_amdgcn_readfirstlane(p.cq[p.b]);
         if (unsigned(end_q)>unsigned(p.active_tq) || row>=end_q*p.h) return;
+        // Search the same prefix as the compact grid. For query t in
+        // [qs,qe), the producing tile is floor(qs*H/M)+b+floor((row-qs*H)/M).
+        // An earlier midpoint with x<=t lies before or on that tile even
+        // with the two floors. A later midpoint with x>t lies after it.
+        int t=row/p.h,b=0,hi=p.b;
+        bool valid=true;
+        while (hi-b>1) {
+            int mid=b+(hi-b)/2;
+            int x=__builtin_amdgcn_readfirstlane(p.cq[mid]);
+            if (unsigned(x)>unsigned(end_q)) { valid=false; break; }
+            if (x<=t) b=mid;
+            else hi=mid;
+        }
+        int qs=__builtin_amdgcn_readfirstlane(p.cq[b]);
+        int qe=__builtin_amdgcn_readfirstlane(p.cq[b+1]);
+        if (!valid || qs<0 || qs>t || qe<=t || qe>end_q || qe-qs>p.nq || (!b && qs)) {
+            output(p,row,d,0.f,-INFINITY);
+            return;
+        }
     }
     size_t n=size_t(p.h)*p.active_tq;
     float sum=0.f,den=0.f,top=-INFINITY;

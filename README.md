@@ -357,7 +357,7 @@ FP16 采用最近偶数舍入，常规测试对照 FP32 矩阵乘法转 FP16 的
 
 ## 吸收式 MLA 前向
 
-[独立 C++ 入口](kernels/hcu/mla/kernel.cuh) 和 [Python 扩展](kernels/hcu/mla/binding.cpp) 只需要一份潜缓存。查询和缓存的前 512 维是吸收后的内容，末 64 维是位置分量。分数用全部 576 维做点积，值取同一缓存的前 512 维。单个折叠块内，四个 wave 分管互不重叠的列，缓存片段在寄存器中同时服务于两次矩阵乘法。不同查询块可读取相同的缓存行。
+[独立 C++ 入口](kernels/hcu/mla/kernel.cuh) 和 [Python 扩展](kernels/hcu/mla/binding.cpp) 只需要一份潜缓存。查询和缓存的前 512 维是吸收后的内容，末 64 维是位置分量。分数用全部 576 维做点积，值取同一缓存的前 512 维。单个折叠块内，四个 wave 分管互不重叠的列，[分块核](kernels/hcu/mla/decode.cuh) 把同一份缓存片段写入 LDS，先做点积，再通过转置读取做值聚合。其余矩阵路径在寄存器中复用片段。不同查询块可读取相同的缓存行。
 
 用 `make standalone` 构建 `attn_mla`，`make python` 构建 `tk_mla.so`。`make check` 运行[独立程序](kernels/hcu/mla/standalone.cpp)和[参考测试](kernels/hcu/mla/test.py)。以下为单步解码示例。
 
@@ -387,7 +387,7 @@ Python 的 `dispatch_mla` 和 C++ 的 `hk_mla::launch` 均以 `q, kv, out` 开�
 - 前缀是设备上的 int32 [B+1]，从 0 开始非递减，每段不超过对应长度上界。可含空段，Tq 必须为正。允许预分配 `cu_seqlens_q[B] <= Tq`、`cu_seqlens_k[B] <= Tk`。不读取未用的输入尾部，不写入查询终值之后的输出和 LSE，LSE 的行步长仍为 Tq。页表为 int32 [B,cols]，长度为 int32 [B]，均由调用方保证与所给上界一致。上界不超过页表容量。越界页号对应的列被屏蔽。核内解析前缀和页表，无主机回读。
 - 可选关键字包括 `softmax_scale`（别名 `scale`，默认 1/24，须有限）、`causal`、`window_left`、`window_right`、`lse`。稠密位置中心为查询下标加 `causal_offset`（默认 0），其他模式按实际段长加 `nk - nq`。窗口两端均含边界，负半径表示无界，因果模式将右半径设为 0。LSE 使用自然对数和 FP32，稠密查询为 [B,H,Nq] 或 [B,H,1,Nq]，变长查询为 [H,Tq]。空 KV 或全掩码行写零，LSE 写负无穷。
 - C++ 用 `hk_mla::view<T>{ptr,{...}}` 传入形状，页表可另传行步长（元素数）。末尾可传 `hk_mla::options`，包括流、缩放和掩码。Python 写入预分配输出并使用当前流。长上下文可按片序归并 FP32 结果与 LSE，分片数受单槽 16 MiB 限制。图捕获时只发射一个核，浮点归约顺序变化可能影响末位。
-- 仅 gfx938 提供 [OCP FP8](kernels/hcu/mla/fp8.cuh)，在上述名称末尾再加 `_fp8`。KV 支持 E4M3FN 和 E5M2，拒绝 FNUZ。Python 用 FP32 设备张量 `kv_scale` [1] 乘键，`v_scale` [1] 乘值，后者默认复用前者。BF16 或 FP16 查询省略 `q_scale`，两种 FP8 查询须传 `q_scale` [1] 或 [H]。BF16 和 FP16 输出省略 `out_scale`，E4M3FN 输出须传 [1] 或 [H]，先除以比例再饱和编码。调用方保证比例为正且有限，输入及缩放后的分数可用有限值表示。C++ 在选项之前传 `hk_mla::scales{kv,q,v,out}`，省略项用空视图。
+- 仅 gfx938 提供 [OCP FP8](kernels/hcu/mla/fp8.cuh)，在上述名称末尾再加 `_fp8`。KV 支持 E4M3FN 和 E5M2，拒绝 FNUZ。Python 用 FP32 设备张量 `kv_scale` [1] 乘键，`v_scale` [1] 乘值，后者默认复用前者。BF16 或 FP16 查询省略 `q_scale`，两种 FP8 查询须传 `q_scale` [1] 或 [H]。BF16 和 FP16 输出省略 `out_scale`，E4M3FN 输出须传 [1] 或 [H]，先除以比例再饱和编码。对齐的分块路径在写入 LDS 时展开 FP8，点积使用查询类型（FP8 查询展开为 FP16）。FP8 输出和仅满足 8 字节对齐的 FP8 查询矩阵路径保留原生 FP8 点积。调用方保证比例为正且有限，输入及缩放后的分数可用有限值表示。C++ 在选项之前传 `hk_mla::scales{kv,q,v,out}`，省略项用空视图。
 
 ## 上游来源
 本项目选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens.git) 的接口和算子示例，遵循 [MIT 许可证](LICENSE)。
