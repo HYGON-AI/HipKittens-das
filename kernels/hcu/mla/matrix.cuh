@@ -7,14 +7,67 @@
 namespace hk_mla::detail {
 using accumulator=rt_fl<16,16,kittens::detail::acc_layout>;
 
+// For a lane written as three base-4 digits (q,b,a), both the key
+// transpose and the native accumulator rotation move a low digit to q.
+// A direct gather aliases two different source lanes on the same bank.
+// X(q,b,a) = (q,b XOR q,a) is an involution. The two gathers below
+// address distinct banks in each half-wave and compose to the desired map.
+__device__ inline unsigned exchange(unsigned value,int src) {
+    auto x=[](int lane) { return lane^((lane>>4)<<2); };
+    auto word=arch::shuffle_word(value,x(laneid()));
+    return arch::shuffle_word(word,x(src));
+}
+
 __device__ inline rt_fl<16,16,col_l> columns(const accumulator& x) {
 #ifdef KITTENS_GFX936
     rt_fl<16,16,col_l> y;
-    kittens::detail::convert_layout(y,x);
+    int l=laneid(),a=l&3,b=(l>>2)&3,q=l>>4;
+    const auto& v=x.tiles[0][0];
+    // Output slot s wants native slot b at source lane (a,q,s).
+    // Lane (q,b,a) in the source chooses slot a XOR pass.
+    const float x0=(a&1) ? v.slot(1) : v.slot(0);
+    const float x1=(a&1) ? v.slot(0) : v.slot(1);
+    const float x2=(a&1) ? v.slot(3) : v.slot(2);
+    const float x3=(a&1) ? v.slot(2) : v.slot(3);
+    auto get=[&](float val,int pass) {
+        return __uint_as_float(exchange(__float_as_uint(val),16*a+4*q+(b^pass)));
+    };
+    float t0=get((a&2) ? x2 : x0,0),t1=get((a&2) ? x3 : x1,1);
+    float t2=get((a&2) ? x0 : x2,2),t3=get((a&2) ? x1 : x3,3);
+    float u0=(b&2) ? t2 : t0,u1=(b&2) ? t3 : t1;
+    float u2=(b&2) ? t0 : t2,u3=(b&2) ? t1 : t3;
+    auto& dst=y.tiles[0][0];
+    dst.slot(0)=(b&1) ? u1 : u0;
+    dst.slot(1)=(b&1) ? u0 : u1;
+    dst.slot(2)=(b&1) ? u3 : u2;
+    dst.slot(3)=(b&1) ? u2 : u3;
     return y;
 #else
     return x;
 #endif
+}
+
+template<class T>
+__device__ inline rt_base<T,col_l> value_columns(const rt_base<T,row_l>& x) {
+    int l=laneid(),a=l&3,base=((l&12)<<2)|((l>>4)<<2);
+    auto pair=[&](int i) {
+        unsigned v=std::bit_cast<uint16_t>(x.slot(i)) |
+                   (unsigned(std::bit_cast<uint16_t>(x.slot(i+1)))<<16);
+        unsigned peer=arch::swap_neighbor_lanes(v);
+        return a&1 ? (v&0xffff0000u)|(peer>>16) : (v&0xffffu)|(peer<<16);
+    };
+    auto lo=pair(0),hi=pair(2);
+    unsigned p=exchange(a&2 ? hi : lo,base|a);
+    unsigned q=exchange(a&2 ? lo : hi,base|(a^2));
+    rt_base<T,col_l> dst;
+    auto store=[&](int i,unsigned u) {
+        dst.slot(i)=std::bit_cast<T>(uint16_t(u));
+        dst.slot(i+1)=std::bit_cast<T>(uint16_t(u>>16));
+        return;
+    };
+    store(0,a&2 ? q : p);
+    store(2,a&2 ? p : q);
+    return dst;
 }
 
 template<class T> __device__ inline rt_base<T,row_l> fragment(const void* ptr,size_t pos,int fmt) {
@@ -197,8 +250,7 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
         for (int d=0;d<D;++d) {
 #pragma unroll
             for (int j=0;j<J;++j) {
-                rt_base<T,col_l> vt;
-                swap_layout(vt,key[j].value(d,p.fk));
+                auto vt=value_columns(key[j].value(d,p.fk));
 #pragma unroll
                 for (int i=0;i<I;++i) {
                     auto& a=o[i][d].tiles[0][0];
