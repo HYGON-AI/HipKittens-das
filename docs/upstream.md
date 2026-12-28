@@ -44,3 +44,7 @@ GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出�
 `row_l` 基块为 16×32，`col_l` 为 32×16。每 lane 持有连续 8 个 K 元素。`transpose` 仅交换外层片段和布局，`swap_layout` 与保持布局的转置要求两轴均为 32 的倍数。64 列共享面板按 8 字节组做 XOR。四种 `mma_*` 允许两种编码任意配对，K 必须为 32 的正倍数，累加器为 FP32 `col_l`。
 
 [缩放 GEMM](../kernels/hcu/gemm/fp8fp32/kernel.cuh) 使用上述 OCP 片段，支持整张量与行列 FP32 比例。海光扩展沿 K 每 128 个元素分组累加，提供 B128（逐行与权重块）、B2D（双端块）和 G128（逐行与逐列）。B128 支持零拷贝列主序激活比例，Python 传逻辑 `[M,kg]`、步长 `(1,M)`，C++ 传物理 `[kg,M]` 和 `group_k::k128_col_a`，其中 `kg=ceil(K/128)`。`hk_fp8::launch` 与 [`tk_fp8.dispatch_scaled_mm`](../kernels/hcu/gemm/fp8fp32/binding.cpp) 支持 BF16、FP16 或 FP32 输出。独立扩展与 `gemm_fp8` 仅为 gfx938 构建，拒绝 FNUZ。与 16 位 GEMM 共用[事件租用逻辑](../kernels/hcu/gemm/shared/workspace.cuh)，FP8 自有每卡 16 MiB 缓存上限，捕获时禁用分片。接口示例、派发和约束见 [README](../README.md)，测试见[独立程序](../kernels/hcu/gemm/fp8fp32/standalone.cpp)与[双卡测试](../kernels/hcu/gemm/fp8fp32/test.py)。
+
+## 吸收式 MLA
+
+上游同一提交的 `analysis/mla_decode/plot.py` 收录 [ROCm/aiter #2039](https://github.com/ROCm/aiter/pull/2039) 的解码延迟表。这里只借用其批次与上下文维度作为问题定义参考。图中的设备和计时数据不能用于判断本工程的性能。[本地实现](../kernels/hcu/mla/kernel.cuh) 将 576 维的单头缓存同时用于分数和 512 维的值聚合，独立提供稠密、变长、分页及分页变长入口。[测试](../kernels/hcu/mla/test.py) 使用显式 FP32 参考，覆盖掩码、尾块、图捕获和 gfx938 的两种 OCP 编码。

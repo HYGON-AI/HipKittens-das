@@ -3,7 +3,7 @@
 
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构均支持 INT8 GEMM 和动态量化。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构均支持 INT8 GEMM 和动态量化。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。另提供单潜缓存吸收式 MLA 前向。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -354,6 +354,40 @@ __device__ inline void center_rows(X& x) {
 对于 A、Bt 均对齐且 M、N、K 都是 64 的倍数的小网格（至多 192 个 64×64 块，512 ≤ K ≤ 8192），采用 64×64×64 单缓冲。部分小网格沿 K 分片，按固定顺序归约 FP32 部分和，舍入结果可能与不分片时略有不同。两种类型在同一个 `tk_kernel.so` 内共用 Split-K 槽位池，每卡缓存至多 4 个 4 MiB 工作区，用事件保护跨流复用，槽位争用时可临时异步分配。调用方无需传入工作区，图捕获时使用不分片的单核路径。
 
 FP16 采用最近偶数舍入，常规测试对照 FP32 矩阵乘法转 FP16 的结果，使用 `atol=rtol=1e-3`。两种架构的部分全对齐整块复用 LDS 做 16 B 合并写回。输出偏移导致未对齐时使用标量写回。FP16 在上述小网格范围内还对至多 32 个块且 K > 6144 的输入启用确定性 Split-K。
+
+## 吸收式 MLA 前向
+
+[独立 C++ 入口](kernels/hcu/mla/kernel.cuh) 和 [Python 扩展](kernels/hcu/mla/binding.cpp) 只需要一份潜缓存。查询和缓存的前 512 维是吸收后的内容，末 64 维是位置分量。分数用全部 576 维做点积，值取同一缓存的前 512 维。单个折叠块内，四个 wave 分管互不重叠的列，缓存片段在寄存器中同时服务于两次矩阵乘法。不同查询块可读取相同的缓存行。
+
+用 `make standalone` 构建 `attn_mla`，`make python` 构建 `tk_mla.so`。`make check` 运行[独立程序](kernels/hcu/mla/standalone.cpp)和[参考测试](kernels/hcu/mla/test.py)。以下为单步解码示例。
+
+```python
+import torch
+import tk_mla
+
+q = torch.randn(2, 1, 16, 576, device="cuda", dtype=torch.bfloat16)
+kv = torch.randn(4, 64, 576, device=q.device, dtype=q.dtype)
+out = torch.empty(2, 1, 16, 512, device=q.device, dtype=q.dtype)
+lse = torch.empty(2, 16, 1, device=q.device, dtype=torch.float32)
+pages = torch.tensor([[2, 0], [1, 3]], device=q.device, dtype=torch.int32)
+lengths = torch.tensor([97, 128], device=q.device, dtype=torch.int32)
+tk_mla.dispatch_mla_paged(q, kv, out, pages, lengths, 128, causal=True, lse=lse)
+```
+
+Python 的 `dispatch_mla` 和 C++ 的 `hk_mla::launch` 均以 `q, kv, out` 开头。下表的后缀与参数按顺序追加。括号中的单头维可以省略，输出形状将查询末维改为 512。
+
+| 后缀 | Q | KV | 其余位置参数 |
+| --- | --- | --- | --- |
+| 无 | [B,Nq,H,576] | [B,Nk,(1),576] | 无 |
+| `_varlen` | [Tq,H,576] | [Tk,(1),576] | `cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k` |
+| `_paged` | [B,Nq,H,576] | [blocks,P,(1),576] | `block_table, seqlens_k, max_seqlen_k` |
+| `_paged_varlen` | [Tq,H,576] | [blocks,P,(1),576] | `cu_seqlens_q, block_table, seqlens_k, max_seqlen_q, max_seqlen_k` |
+
+- 两种架构都支持同型 BF16 或 FP16 输入与输出，H 和 P 为任意正整数。P 为 1 时可直接使用三维 token 池。张量须在同一设备、自然对齐且连续，页表允许单位列步长且行步长不小于列数。写入区域与其他张量不得重叠。各维和展平的查询行数须适合有符号 32 位索引，地址计算采用 64 位。
+- 前缀是设备上的 int32 [B+1]，从 0 开始非递减，终值为总行数。可含空段，Tq 必须为正。页表为 int32 [B,cols]，长度为 int32 [B]，均由调用方保证与所给上界一致。上界不超过页表容量。越界页号对应的列被屏蔽。核内解析前缀和页表，无主机回读。
+- 可选关键字包括 `softmax_scale`（别名 `scale`，默认 1/24，须有限）、`causal`、`window_left`、`window_right`、`lse`。稠密位置中心为查询下标加 `causal_offset`（默认 0），其他模式按实际段长加 `nk - nq`。窗口两端均含边界，负半径表示无界，因果模式将右半径设为 0。LSE 使用自然对数和 FP32，稠密查询为 [B,H,Nq] 或 [B,H,1,Nq]，变长查询为 [H,Tq]。空 KV 或全掩码行写零，LSE 写负无穷。
+- C++ 用 `hk_mla::view<T>{ptr,{...}}` 传入形状，页表可另传行步长（元素数）。末尾可传 `hk_mla::options`，包括流、缩放和掩码。Python 写入预分配输出并使用当前流。长上下文可按片序归并 FP32 结果与 LSE。图捕获时只发射一个核，浮点归约顺序变化可能影响末位。
+- 仅 gfx938 提供 [OCP FP8](kernels/hcu/mla/fp8.cuh)，在上述名称末尾再加 `_fp8`。KV 支持 E4M3FN 和 E5M2，拒绝 FNUZ。Python 用 FP32 设备张量 `kv_scale` [1] 乘键，`v_scale` [1] 乘值，后者默认复用前者。BF16 或 FP16 查询省略 `q_scale`，两种 FP8 查询须传 `q_scale` [1] 或 [H]。BF16 和 FP16 输出省略 `out_scale`，E4M3FN 输出须传 [1] 或 [H]，先除以比例再饱和编码。调用方保证比例为正且有限，输入及缩放后的分数可用有限值表示。C++ 在选项之前传 `hk_mla::scales{kv,q,v,out}`，省略项用空视图。
 
 ## 上游来源
 本项目选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens.git) 的接口和算子示例，遵循 [MIT 许可证](LICENSE)。
