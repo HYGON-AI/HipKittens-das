@@ -5,6 +5,8 @@
 
 本工程选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens/tree/aa66af163255c742201f6c2b1dfc81b6cb9b09eb) 提交 `aa66af163255c742201f6c2b1dfc81b6cb9b09eb` 的接口和算子示例，沿用 [MIT 许可](../LICENSE)。下表上游路径相对该提交，`origin/cdna3@5cba0d2f` 仅作为示例和单测结构参考。构建及运行均不需要上游工作树。
 
+另参考 [sim/int8 固定提交](https://github.com/HazyResearch/HipKittens/tree/f54e7a57fc4c860ceebb1e34bd7cb64d248dab4e) 的 `include/common/base_types.cuh`、`include/types/register/rt*.cuh`、`include/ops/warp/register/tile/mma.cuh` 和 `kernels/gemm/int8int32/INT8_4wave/4_wave.cu`。保留无比例 INT32 点积接口语义，按 HCU 的 16×16×32 MMAC 重新实现[整数指令](../include/hcu/arch/integer.cuh)与[分块 GEMM](../kernels/hcu/gemm/int8fp32/tile.cuh)。gfx936 采用原生累加槽位，gfx938 直接累加到列布局。分组比例、分片归约和动态激活量化为本工程扩展。验证见 [Wave64 测试](../tests/unit/hcu/integer.hpp) 和[算子测试](../kernels/hcu/gemm/int8fp32/test.py)。不引入上游二进制或构建依赖。
+
 | 上游参考 | 本工程实现 | 适配范围 |
 | --- | --- | --- |
 | `kernels/cdna4/attn/{gqa_backwards,gqa_causal_backwards}/` | [注意力反向](../kernels/hcu/attn/backward.cuh)、[四波协作核](../kernels/hcu/attn/bwd_core.cuh)、[反向绑定](../kernels/hcu/ops_bwd/binding.cpp) | 双架构稠密与打包变长 GQA，支持滑动窗口和四档头维。按查询与键分两次扫描，以 FP32 定序归并替代全局浮点原子累加。图捕获无需临时分配 |

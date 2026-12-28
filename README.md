@@ -3,7 +3,7 @@
 
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构均支持 INT8 GEMM 和动态量化。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -93,6 +93,37 @@ epi.dispatch("rmsnorm_swiglu", x, w, y, r=r)
 旋转头宽 Dh 为正偶数且整除每个投影宽度。传 `cos, sin` 各 `[M,Dh/2]` 时按分半对计算 `(x*c-y*s, y*c+x*s)`，传交错 `cos_sin[M,Dh]` 时按相邻对计算 `(x*c+y*s, y*c-x*s)`。两种表互斥。
 
 行归约可给有限正数 `eps`（默认 1e-5）与 FP32 `partials[ceil(N/16),M]`。捕获 HIP Graph 时行归约必须显式给出 partials，形成两个节点。其余入口捕获为单核。捕获期间停用 Split-K，累加次序可能与普通流不同。普通流按容量缩减分片，使用独立事件池，每卡最多缓存四个 4 MiB 槽。超大行归约或池争用时可临时异步分配。测试见 [test.py](kernels/hcu/gemm/epilogue/test.py)。
+
+## 双架构 W8A8 GEMM 和动态量化
+
+[整数 GEMM](kernels/hcu/gemm/int8fp32/kernel.cuh) 和[动态量化](kernels/hcu/gemm/int8fp32/quant.cuh) 共用扩展 `tk_int8.so`。用 `make standalone` 构建 `gemm_int8`，`make python` 构建扩展，`make check` 执行两套测试。所有张量须位于同一设备，采用自然对齐的连续存储，输出与其他参数不得重叠。允许正维度、尾块和非零存储偏移。以下列主序例外仅适用于激活比例。
+
+```python
+import torch
+from tk_int8 import dynamic_quant, dispatch_scaled_mm
+
+m, n, k = 65, 131, 257
+kg, ng = (k + 127) // 128, (n + 127) // 128
+x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+a = torch.empty_like(x, dtype=torch.int8)
+bt = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+sa = torch.empty(kg, m, device="cuda", dtype=torch.float32).T
+sb = torch.full((ng, kg), 0.02, device="cuda", dtype=torch.float32)
+out = torch.empty(m, n, device="cuda", dtype=x.dtype)
+dynamic_quant(x, a, sa, group_k=128)
+dispatch_scaled_mm(a, bt, out, sa, sb, group_k=128)
+raw = torch.empty_like(out, dtype=torch.int32)
+dispatch_scaled_mm(a, bt, raw)
+```
+
+两个操作均写入预分配的输出并使用当前流。C++ 入口为 `hk_int8::launch` 与 `hk_int8::dynamic_quant`，参数用 `hk_int8::matrix<T>{ptr,1,1,rows,cols}` 描述，末尾可传当前设备的流。详见[独立程序](kernels/hcu/gemm/int8fp32/standalone.cpp)。
+
+- 输入为有符号 INT8 的 `A[M,K]` 和 `Bt[N,K]`。省略两个比例时只允许 INT32 输出，返回点积的低 32 位，按有符号补码解释。完整点积的最坏正值为 `16384*K`。不支持带比例写 INT32。
+- 带比例时只允许 BF16、FP16、FP32 输出。比例均为 FP32。整张量模式用两个单元素，逐行逐列模式用 `[M,1]` 和 `[1,N]`，Python 也接受 `[M]` 和 `[N]`。两种模式的完整点积和分片归约均按上述整数规则计算，最后执行 `(float(dot)*sa)*sb`。
+- 分组模式建议显式指定 `group_k=128`，特别是 K 不超过 128 时。激活比例为 `[M,kg]`，权重比例为 `[ng,kg]`（B128）或 `[N,kg]`（G128）。每组整数点积准确转换至 FP32，执行 `fma(float(dot),sa*sb,acc)`。分片时先按组在片内累加，再按片序归并，末位可能随归约顺序变化。C++ 传 `hk_int8::group_k::k128`。B128 还支持激活比例步长 `(1,M)`，C++ 传物理 `[kg,M]` 和 `k128_col_a`。捕获图时跳过工作区与分片。
+- 动态量化接受 BF16 或 FP16。默认每行一组，比例输出为 `[M,1]`。按 128 分组时保留尾组，输出 `[M,kg]`，支持上述两种存储顺序。C++ 选择 `quantization::token`、`group128` 或 `group128_col`。先将非有限样本替换为零，再以 FP32 计算 `s = max(max(abs(x)), 1e-10) / limit` 和 `x/s`。INT8 以最近偶数舍入，饱和到 ±127。仅 gfx938 支持 OCP E4M3FN，饱和到 ±448。此时量化结果可供 `tk_fp8` 使用。
+
+Wave64 原语的 `int8` 和 `uint8` 使用 16×32 行布局或 32×16 列布局。四种矩阵转置组合均要求两侧同号，累加片为 16×16 的 `int32`。同类型复制保持位模式，整数与浮点间的异型复制经 FP32 转换，写整数时采用最近偶数舍入与目标类型全范围饱和，NaN 写零。
 
 ## gfx938 缩放 FP8 GEMM
 
