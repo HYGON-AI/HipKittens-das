@@ -40,20 +40,28 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
     bool single=tile && !p.cq && p.page && p.nq==1 && opt.window_left<0;
     bool fast=single && p.shift>=0 && fq==fk && fk==fo && uintptr_t(p.o)%16==0;
     int n=blocks(p,m);
-    if (single && m==32 && int64_t(n)*std::clamp(p.nk/64,1,64)<cu) {
+    // One tile can span several query positions. Bound the union of
+    // their windows before deciding whether an ordered join is worthwhile.
+    int positions=2+(m-2)/p.h;
+    int span=int(std::min<int64_t>(p.nk,p.hi-p.lo+positions));
+    if (m==32 && ((single && int64_t(n)*std::clamp(p.nk/64,1,64)<cu) ||
+                  (tile && span<p.nk && span<256 && n<=cu/2))) {
         m=16;
         n=blocks(p,m);
     }
     if (status==hipStreamCaptureStatusNone && n<2*cu) {
         if (single) {
-            // Whole rounds of blocks avoid an almost empty final round.
+            // Whole rounds of blocks avoid an almost empty final per_round.
             // The scan shrinks as 1/s, while the ordered join grows as s.
-            int target=(m==16 ? 2 : 1)*(cu/n);
+            // A long scan amortizes a second round and its extra partials.
+            int per_round=cu/n;
+            int target=(m==16 ? 2 : 1)*per_round;
+            if (m==32 && p.nk>=1024 && p.nk/256>=per_round) target=(2*cu)/n;
             int balance=int(std::sqrt(double(p.nk)/4.0));
             p.splits=std::max(1,std::min({64,target,p.nk/64,balance}));
         } else {
             int target=1+(2*cu-1)/n;
-            p.splits=std::max(1,std::min({64,target,p.nk/(m==4 ? 32 : 128)}));
+            p.splits=std::max(1,std::min({64,target,span/(m==4 ? 32 : 128)}));
         }
     }
     p.splits=bounded_splits(p,p.splits);
