@@ -3,7 +3,7 @@
 
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -58,6 +58,41 @@ torch.testing.assert_close(c, (a.float() @ bt.float().T).bfloat16(),
 ```
 
 三个参数均为同卡、连续的二维张量，必须同为 `torch.bfloat16` 或同为 `torch.float16`，形状依次为 `A[M,K]`、`Bt[N,K]`、`C[M,N]`。C 不能与输入重叠。M、N、K 都须为正且不超过 `INT_MAX`，并满足 `ceil(M/64) * ceil(N/64) <= INT_MAX`。调用在输入设备的当前 stream 异步覆盖 C，返回 `None`。不提供自动求导或任意步长支持。
+
+## 动态形状融合 GEMM
+
+两种架构的 `make check` 都会构建并运行 [gemm_epilogue](kernels/hcu/gemm/epilogue/standalone.cpp) 和 [tk_epilogue.so](kernels/hcu/gemm/epilogue/binding.cpp)。扩展提供一个异步入口，在当前流写入预分配输出，返回 `None`。C++ 用 [kernel.cuh](kernels/hcu/gemm/epilogue/kernel.cuh) 中的 `hk_gemm::epilogue::launch(op, a, bt, out, options, stream)`。张量使用 `hk_ops::tensor<T>`，操作用 `op::silu` 等枚举，附加参数放入 `options<T>`。
+
+```python
+import torch
+import tk_epilogue as epi
+
+m, n, k = 17, 130, 33
+x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+w = torch.randn(n, k, device=x.device, dtype=x.dtype)
+h = torch.empty(m, n, device=x.device, dtype=x.dtype)
+r = torch.empty(m, device=x.device, dtype=torch.float32)
+partials = r.new_empty(((n + 15) // 16, m))
+epi.dispatch("inv_rms", x, w, h, r=r, partials=partials)
+y = h.new_empty((m, n // 2))
+epi.dispatch("rmsnorm_swiglu", x, w, y, r=r)
+```
+
+设 `Z = a[M,K] @ bt[N,K].T`。M、N、K 为正整数，满足索引、分配与网格上限。输入输出均为同卡连续张量，除注明 FP32 的参数外同为 BF16 或 FP16。禁止任一输出与输入或另一输出重叠。以下参数均按需提供，额外参数会被拒绝。融合在 FP32 累加器上计算，最后按最近偶数舍入。
+
+| `dispatch(op, a, bt, out, **kwargs)` | 关键字与语义 |
+| --- | --- |
+| `noop`、`silu`、`scale` | 原 GEMM、SiLU(Z)、Z 乘有限主机标量或设备 FP32 `scale[1]`。C++ 对应 `alpha` 或 `scale` |
+| `bias`、`residual_add` | 分别加 `bias[N]` 或 `residual[M,N]` |
+| `rmsnorm`、`rmsnorm_scale` | 乘外部 FP32 `r[M]`，后者再乘 `gamma[N]`。输入通道权重需预先应用 |
+| `swiglu`、`rmsnorm_swiglu` | N 为偶数。后者先乘 r，再按前后半列得到 gate 和 up，输出 `SiLU(gate)*up`，宽 N/2 |
+| `rope`、`rmsnorm_rope` | 按头旋转，后者先乘 r |
+| `qkv` | `bt`、`wk`、`wv` 独立投影并乘 r，仅 Q/K 旋转。直接写 `out[M,N]`、`out_k[M,V]`、`out_v[M,V]`，两个附加权重均为 `[V,K]` |
+| `inv_rms`、`residual_rms`、`residual_rms_gamma` | 令 H 为 Z，后两者再加 residual。写出 H 和 FP32 `r[M] = rsqrt(mean(H², dim=1)+eps)`。最后一项还写 `hg[M,N] = H * gamma[N]`。统计量和 hg 均使用窄化前的 H |
+
+旋转头宽 Dh 为正偶数且整除每个投影宽度。传 `cos, sin` 各 `[M,Dh/2]` 时按分半对计算 `(x*c-y*s, y*c+x*s)`，传交错 `cos_sin[M,Dh]` 时按相邻对计算 `(x*c+y*s, y*c-x*s)`。两种表互斥。
+
+行归约可给有限正数 `eps`（默认 1e-5）与 FP32 `partials[ceil(N/16),M]`。捕获 HIP Graph 时行归约必须显式给出 partials，形成两个节点。其余入口捕获为单核。捕获期间停用 Split-K，累加次序可能与普通流不同。普通流按容量缩减分片，使用独立事件池，每卡最多缓存四个 4 MiB 槽。超大行归约或池争用时可临时异步分配。测试见 [test.py](kernels/hcu/gemm/epilogue/test.py)。
 
 ## gfx938 缩放 FP8 GEMM
 
@@ -137,9 +172,47 @@ tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
 
 纯 HIP C++20 入口见 [rotary](kernels/hcu/rotary/kernel.cuh)、[softmax](kernels/hcu/softmax/kernel.cuh) 和 [layernorm / rmsnorm](kernels/hcu/layernorm/kernel.cuh)。用 `hk_ops::tensor<T>{ptr, {rows, cols}}` 描述当前设备的连续存储，可传第三个参数指定元素步长供校验。各命名空间的 `launch` 参数顺序同 Python，末尾可传同卡 `hipStream_t`，默认空流。调用方负责存储和 stream 的生命周期，详见 [独立测试](kernels/hcu/ops/standalone.cpp) 和 [Python 测试](kernels/hcu/ops/test.py)。
 
+## RoPE、Softmax 与归一化反向
+
+双架构均支持 BF16、FP16。仅计算指定的梯度，由调用方预分配连续输出，所有输出须彼此独立并与输入不重叠。见 [C++ 入口](kernels/hcu/ops_bwd/kernel.cuh) 中的 `hk_ops::backward` 和 [独立测试](kernels/hcu/ops_bwd/standalone.cpp)。`make check` 同时构建并测试 `ops_bwd` 和 `tk_ops_bwd.so`。
+
+```python
+import tk_ops_bwd as bwd
+
+bwd.rotary_backward(dout, cos, sin, dx)
+bwd.softmax_backward(dout, y, dx)
+bwd.rmsnorm_backward(dout, x, weight, dx, eps=1e-5, dw=dw, rstd=rstd)
+bwd.layernorm_backward(dout, x, weight, dx, dw=dw, db=db, mean=mean, rstd=rstd)
+```
+
+- 宽度与秩沿用对应前向。RoPE 对旋转区施加转置，尾段透传。Softmax 使用已存的同类型概率 `y`，不重新归一化。
+- 归一化要求正有限 `eps`，默认 `1e-5`。可传 `residual` 复现前向同精度舍入后的和，也可直接以该和作为 `x`。可选 `d_residual` 写入与 `dx` 相同的梯度。此接口只接收归一化输出的上游梯度。
+- 可省略统计量并在 FP32 重算，或传入同一前向的连续 FP32 统计量，形状为 `[rows]` 或输入去掉末维。RMSNorm 接收 `rstd`，LayerNorm 要求 `mean` 与 `rstd` 同时提供或同时省略。
+- 可选 `dw` 和 LayerNorm 的 `db` 为宽度向量，各自支持输入类型或 FP32。常规流按固定次序归并分片。图捕获无需外部工作区，多行且请求列梯度时使用两个节点，其余一个节点。两条路径归约次序可能不同。
+
+## FlashAttention / GQA 训练反向
+
+双架构 BF16、FP16，支持 `D=32/64/128/256` 和 `H % Hkv == 0`。使用对应[前向](kernels/hcu/attn/kernel.cuh)保存的输出和 FP32 自然对数 LSE。传入相同的掩码、偏移与缩放，三个预分配梯度与对应输入同形同类型，互不重叠且不与输入重叠。
+
+```python
+import tk_ops_bwd as bwd
+
+bwd.attention_backward(dout, q, k, v, out, lse, dq, dk, dv,
+                       causal=False, causal_offset=0, scale=None,
+                       window_left=-1, window_right=-1)
+bwd.attention_varlen_backward(dout, q, k, v, out, lse, dq, dk, dv,
+                             cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                             causal=False, scale=None, window_left=-1, window_right=-1)
+```
+
+- 稠密 Q、K 分别为 `[B,Nq,H,D]`、`[B,Nk,Hkv,D]`，LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`。窗口中心为 `q + causal_offset`，无窗且非因果时偏移须为零。
+- 变长 Q、K 分别为 `[Tq,H,D]`、`[Tk,Hkv,D]`，LSE 为 `[H,Tq]`。设备端 int32 前缀须从零开始单调覆盖有效 token，每段不超过主机上限。按段右下对齐，允许空段和 `Tk=0`。不写前缀末项之后的预留容量。
+- 负半径表示该侧无界，因果时右半径按零处理。默认比例为 `1/sqrt(D)`。仅支持有限激活与有限有效分数。全掩码行的 dQ、无查询覆盖的 dK 和 dV 均为零。
+- [C++ 入口](kernels/hcu/attn/backward.cuh) 为 `hk_ops::backward::attention`、`attention_varlen`。输出参数后，前者接收因果标志、偏移、窗口、可选比例与流，后者接收两组前缀与长度上限、因果标志、窗口、可选比例与流。常规流按固定顺序归并分片，图捕获重算行点积，使用两个节点且不租工作区。两种归约顺序可能产生舍入差异。
+
 ## FlashAttention / GQA 前向
 
-`tk_ops.dispatch_attention(q, k, v, out, causal=False, causal_offset=0, scale=None, lse=None)`
+`tk_ops.dispatch_attention(q, k, v, out, causal=False, causal_offset=0, scale=None, lse=None, *, window_left=-1, window_right=-1)`
 在输入设备当前流异步写入 `out` 和可选的 `lse`，返回 `None`。
 [纯 HIP C++20 入口](kernels/hcu/attn/kernel.cuh) 为
 `hk_ops::attention::launch(q,k,v,out,causal,causal_offset,scale,lse,stream)`。
@@ -148,8 +221,8 @@ tk_ops.dispatch_layernorm(x, w, x.new_zeros(128), y)
 - Q、O 为 `[B,Nq,H,D]`，K、V 为 `[B,Nkv,Hkv,D]`。四者同为 BF16 或 FP16。D 可取 32、64、128、256。H 是 Hkv 的正整数倍，查询头 h 读取键值头 `h / (H / Hkv)`（整除），支持 MHA、GQA 和 MQA。
 - 可选 FP32 LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`，保存自然对数底的 log-sum-exp。所有张量必须连续、同卡、自然对齐，禁止负视图位，输出与任何输入或其他输出不得重叠。维度均为正，序列长度最多 `2^28`，展平行数和网格块数不超过 `INT_MAX`。
 - 默认缩放系数为 `1/sqrt(D)`，也可传有限正数、负数或零。要求输入、FP32 点积和缩放后的分数（含以 2 为底的指数换算）有限。快速最大值和概率舍入仅面向有限分数与内部负无穷掩码，不保证 NaN、Inf 传播或 FP32 溢出行为。
-- 因果模式保留 `k_idx <= q_idx + causal_offset`，默认左上对齐。传 `Nkv-Nq` 即右下对齐。偏移按有符号 64 位裁剪至 `[-Nq,Nkv]`。全掩码行输出零和负无穷 LSE。非因果调用要求偏移为零。每块均按新行最大值重缩放历史累加量，无 dropout。
-- 当 `Nkv >= 1024`、D 为 64/128/256、Q/K/V/O 均为 16 B 对齐且单块字节跨度可用 32 位表示时，[长序列路径](kernels/hcu/attn/long.cuh) 将 K 和 V 分段直写同一块 16 KiB 共享内存，支持非整除尾块。其余输入沿用通用路径。
+- 因果模式保留 `k_idx <= q_idx + causal_offset`，默认左上对齐。传 `Nkv-Nq` 即右下对齐。无窗时偏移按有符号 64 位裁剪至 `[-Nq,Nkv]`。全掩码行输出零和负无穷 LSE。无窗非因果调用要求偏移为零。每块均按新行最大值重缩放历史累加量，无 dropout。
+- 无窗稠密输入中，当 `Nkv >= 1024`、D 为 64/128/256、Q/K/V/O 均为 16 B 对齐且单块字节跨度可用 32 位表示时，[长序列路径](kernels/hcu/attn/long.cuh) 将 K 和 V 分段直写同一块 16 KiB 共享内存，支持非整除尾块。其余输入沿用通用路径。
 
 ```python
 import torch
@@ -161,6 +234,56 @@ out = torch.empty_like(q)
 lse = torch.empty(1, 8, 17, device=q.device, dtype=torch.float32)
 tk_ops.dispatch_attention(q, k, v, out, causal=True, causal_offset=65-17, lse=lse)
 ```
+
+### 滑动窗口与变长序列
+
+左右半径为负表示该侧无界，否则保留中心 `c` 两侧指定距离内的键，包含端点。因果时右半径强制为 0。稠密中心为 `q_idx + causal_offset`，启用窗口时先计算对角线边界再裁剪。C++ 在 `out` 后插入 `hk_ops::attention::window{left,right}` 即可使用窗口，原无窗重载不变。
+
+`tk_ops.dispatch_attention_varlen(q, k, v, out, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False, scale=None, lse=None, *, window_left=-1, window_right=-1)` 按段右下对齐，中心为段内 `q_idx + nk - nq`。Q/O 为 `[Tq,H,D]`，K/V 为 `[Tk,Hkv,D]`，可选 FP32 LSE 为 `[H,Tq]`。沿用上面的类型、存储及空行规则。Tq 为正，允许 Tk 为零，二者均不超过 `2^28`。
+
+- 两个前缀为同卡连续 int32 向量 `[B+1]`，`1 <= B <= 2^27`。调用方保证从 0 开始、单调不减、末项不超过对应容量，执行期间只读。可含空段，预分配尾部不写。主机传入的段长上界不超过 `2^28`，Q 上界为正，K 上界非负。整数参数不接受布尔值。
+- C++ 用 `hk_ops::attention::launch_varlen(q,k,v,out,cu_q,cu_k,max_q,max_k,causal,win,scale,lse,stream)`。前缀传 `prefix_view{ptr,size}`，K/V 可传三阶张量或 [kv_view<T>](kernels/hcu/attn/varlen.cuh) 的连续视图 `{ptr,Tk,Hkv,D}`，空 KV 可传空指针。设备端局部越界检查不替代调用方的前缀校验。发射不回读前缀，支持单节点图捕获。
+- 窗口和变长入口在上述对齐及跨度条件下，D=64 且 K 上界至少 256 或 D 为 128/256 时使用长核，其余走通用核。
+
+```python
+# 沿用上例的张量，先做稠密滑窗，再将缓冲划分成两段。
+tk_ops.dispatch_attention(q, k, v, out, causal=True, causal_offset=48, window_left=15)
+cq = torch.tensor([0, 1, 17], dtype=torch.int32, device=q.device)
+ck = torch.tensor([0, 32, 65], dtype=torch.int32, device=q.device)
+tk_ops.dispatch_attention_varlen(q[0], k[0], v[0], out[0], cq, ck, 16, 33,
+                                 causal=True, window_left=15, lse=lse[0])
+```
+
+### 分页 KV 缓存
+
+两种架构均可从只读页池计算注意力。页池和页表由调用方管理，允许请求共享前缀页。按每个请求的实际长度右下对齐，沿用上面的精度、窗口和空行语义。
+
+```python
+tk_ops.dispatch_attention_paged(q, k_cache, v_cache, out, block_table, seqlens_k,
+                                max_seqlen_k, causal=True, lse=lse)
+tk_ops.dispatch_attention_paged_varlen(q_flat, k_cache, v_cache, out_flat, cu_seqlens_q,
+                                       block_table, seqlens_k, max_seqlen_q, max_seqlen_k,
+                                       causal=True, window_left=511)
+```
+
+- 两个入口的可选参数均为 `causal=False, scale=None, lse=None, *, window_left=-1, window_right=-1`。稠密 Q/O 为 `[B,Nq,H,D]`，LSE 为 `[B,H,Nq]` 或 `[B,H,1,Nq]`。打包 Q/O 为 `[Tq,H,D]`，LSE 为 `[H,Tq]`，查询前缀沿用变长契约。查询总数、查询及键长度上界均不超过 `2^28`。
+- K/V 同形连续 `[num_blocks,P,Hkv,D]`，也可直接传连续 `[num_tokens,Hkv,D]`（P=1）。页表是同卡 int32 `[B,cols]`，允许行跨距 ≥ cols 的列连续切片。连续同卡 int32 `seqlens_k[B]` 给出每行有效键数，须在 `[0,max_seqlen_k]` 内。要求 `cols ≥ ceil(max_seqlen_k/P)`，有效页号从 0 开始且小于 num_blocks，未用槽可填 -1。上界为 0 时允许空页池和零列表。
+- C++ 在 [paged.cuh](kernels/hcu/attn/paged.cuh) 提供 `hk_ops::attention::launch_paged` 和 `launch_paged_varlen`。必选参数顺序同上，可选尾参为 `causal, win, scale, lse, stream`。K/V 传张量或 `cache_view<T>`，页表传 `table_view{ptr,B,cols,pitch}`（元素单位），长度传 `lengths_view{ptr,B}`。
+- [子波前流式核](kernels/hcu/attn/decode.cuh) 覆盖短稠密查询（Nq ≤ 4）和打包单 token 解码（max_seqlen_q = 1）的小页、非对齐及长核不准入路径。对齐大页按查询长度、头比与并行度选择流式核或分页长核。
+- 短稠密查询的 D=32/64/128/256 均支持 Split-KV，按有效跨度、并行度和容量选择分片数，按固定分片顺序归并 FP32 输出和 LSE。独立事件池每卡最多缓存 4 个 4 MiB 槽，争用时可临时异步分配。图捕获期间自动走单核，舍入可与分片路径不同。
+
+### gfx938 OCP FP8 注意力
+
+[FP8 接口](kernels/hcu/attn/fp8.cuh)沿用以上四种布局、掩码和页表规则。C++ 的 `launch_fp8`、`launch_varlen_fp8`、`launch_paged_fp8`、`launch_paged_varlen_fp8` 接收连续 `fp8_view{ptr, shape}`，在形状和索引参数后传 `fp8_scales{q, k, v, out}`，各项为 `descale_view{ptr, count}`。Python 在对应的 `dispatch_attention`、`dispatch_attention_varlen`、`dispatch_attention_paged`、`dispatch_attention_paged_varlen` 名称后加 `_fp8`，以关键字指定比例。例如已有同卡的紧致 Q、K、V 和输出时可调用
+
+```python
+tk_ops.dispatch_attention_varlen_fp8(q, k, v, out, cu_q, cu_k, max_q, max_k,
+    causal=True, q_scale=sq, k_scale=sk, v_scale=sv, lse=lse)
+```
+
+- 仅支持 `gfx938`，D 为 64、128 或 256。Q、K、V 分别可用 E4M3FN 或 E5M2，拒绝 FNUZ。分页还接受 BF16/FP16 Q，此时省略 `q_scale`。每个 FP8 输入都必须乘以各自的反量化比例。
+- 各比例独立选同卡连续 FP32 向量，长度为 1 或对应头数（Q/O 为 H，K/V 为 Hkv）。比例值须有限且为正。BF16/FP16 输出省略 `out_scale`，E4M3FN 输出必须提供，FP32 合并后除以该比例并饱和舍入。稠密查询的 FP32 LSE 仅取 `[B,H,Nq]`，打包查询取 `[H,Tq]`。
+- 矩阵路径按 64 键块在线更新，分母保留 FP32，未归一化权重乘 256 后以 E4M3 参与 PV，存在量化误差。流式路径将 KV 成对解码到 FP32。短查询可复用分页工作区做确定性分片，图捕获退回单核，分片边界变化可能改变舍入和权重量化结果。
 
 ## Wave64 寄存器与共享向量
 

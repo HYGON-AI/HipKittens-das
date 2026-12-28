@@ -227,6 +227,153 @@ void invalid() {
     reject([&]{ attention::launch(q,q,q,o,true,0,1.f,{reinterpret_cast<float*>(dst.ptr+256),{1,2,4}}); });
     return;
 }
+template<class T>
+void windows(hipStream_t st) {
+    using namespace hk_ops::attention;
+    constexpr int n=64, d=64;
+    buffer<T> a(vector<T>(n*d,quant<T>(0))), y(vector<T>(n*d,quant<T>(NAN)));
+    buffer<float> l(n);
+    tensor<T> x{a.ptr,{1,n,1,d}}, out{y.ptr,{1,n,1,d}};
+    tensor<float> z{l.ptr,{1,1,n}};
+    auto check_rows=[&](bool upper) {
+        HK_CHECK(hipStreamSynchronize(st));
+        auto values=l.read();
+        for (int i=0; i<n; ++i) {
+            float ref=std::log(float(upper?n-i:n));
+            if (!(std::abs(values[i]-ref)<3e-4f)) throw std::runtime_error("window diagonal");
+        }
+        ++passed;
+    };
+    launch(x,x,x,out,window{600'000'000,0},false,600'000'000,std::nullopt,z,st);
+    check_rows(true);
+    launch(x,x,x,out,window{INT_MAX,INT_MAX},false,0,std::nullopt,z,st);
+    check_rows(false);
+    tensor<T> q{a.ptr,{n,1,d}}, o{y.ptr,{n,1,d}};
+    tensor<float> ls{l.ptr,{1,n}};
+    buffer<int32_t> cs(vector<int32_t>{0,0,n}), zeros(vector<int32_t>{0,0,0});
+    prefix_view c{cs.ptr,3}, empty{zeros.ptr,3};
+    launch_varlen(q,q,q,o,c,c,n,n,false,{},std::nullopt,ls,st);
+    check_rows(false);
+    kv_view<T> nil{nullptr,0,1,d};
+    launch_varlen(q,nil,nil,o,c,empty,n,0,true,{},std::nullopt,ls,st);
+    HK_CHECK(hipStreamSynchronize(st));
+    for (auto v : y.read()) if (expand(v)!=0) throw std::runtime_error("empty KV output");
+    for (auto v : l.read()) if (v!=-INFINITY) throw std::runtime_error("empty KV LSE");
+    ++passed;
+    auto reject=[&](auto fn) {
+        try { fn(); } catch (const std::invalid_argument&) { ++rejected; return; }
+        throw std::runtime_error("accepted invalid packed attention");
+    };
+    reject([&]{ launch_varlen(q,q,q,o,c,c,0,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{cs.ptr,2},n,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{nullptr,3},n,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{reinterpret_cast<int32_t*>(y.ptr),3},n,n); });
+    reject([&]{ launch_varlen(q,q,q,o,c,{reinterpret_cast<int32_t*>(l.ptr),3},n,n,false,{},1.f,ls); });
+    reject([&]{ launch_varlen(q,q,q,o,c,c,n,n,false,{},1.f,z); });
+    reject([&]{ launch_varlen(q,nil,q,o,c,c,n,n); });
+    reject([&]{ (void)kv_view<T>{nullptr,1,1,d}; });
+}
+
+template<class T>
+void paged_attention(hipStream_t st) {
+    using namespace hk_ops::attention;
+    constexpr int d=128, h=4, n=3, page=16, pages=128;
+    buffer<T> a(vector<T>(2*n*h*d,quant<T>(0))), y(vector<T>(2*n*h*d,quant<T>(NAN)));
+    buffer<T> kv(vector<T>(pages*page*d,quant<T>(1)));
+    buffer<float> l(2*n*h);
+    // Shared pages and a sliced table with no padding after the last row.
+    vector<int32_t> ids(pages*2+3,-1);
+    for (int i=0; i<pages; ++i) ids[i]=ids[i+pages+3]=pages-1-i;
+    buffer<int32_t> tab(ids), len(vector<int32_t>{2048,2031}), cs(vector<int32_t>{0,n,2*n});
+    tensor<T> x{a.ptr,{2,n,h,d}}, out{y.ptr,{2,n,h,d}}, cache{kv.ptr,{pages,page,1,d}};
+    tensor<float> ls{l.ptr,{2,h,n}};
+    table_view t{tab.ptr,2,pages,pages+3};
+    lengths_view lengths{len.ptr,2};
+    for (int left : {31,-1}) {
+        launch_paged(x,cache,cache,out,t,lengths,2048,true,{left,0},std::nullopt,ls,st);
+        HK_CHECK(hipStreamSynchronize(st));
+        for (auto val : y.read()) if (expand(val)!=1) throw std::runtime_error("paged output");
+        auto z=l.read();
+        for (int i=0; i<2*h*n; ++i) {
+            int count=left<0 ? (i<h*n ? 2048 : 2031)-n+i%n+1 : left+1;
+            if (!(std::abs(z[i]-std::log(float(count)))<3e-4f)) throw std::runtime_error("paged LSE");
+        }
+        ++passed;
+    }
+    tensor<T> q{a.ptr,{2*n,h,d}}, o{y.ptr,{2*n,h,d}};
+    cache_view<T> empty{nullptr,0,1,d};
+    launch_paged_varlen(q,empty,empty,o,{cs.ptr,3},{nullptr,2,0,0},lengths,n,0,
+                        false,{},std::nullopt,{l.ptr,{h,2*n}},st);
+    HK_CHECK(hipStreamSynchronize(st));
+    for (auto val : y.read()) if (expand(val)!=0) throw std::runtime_error("empty cache output");
+    for (auto val : l.read()) if (val!=-INFINITY) throw std::runtime_error("empty cache LSE");
+    ++passed;
+    auto reject=[&](table_view bad, lengths_view sizes, tensor<float> z) {
+        try { launch_paged(x,cache,cache,out,bad,sizes,2048,false,{},1.f,z,st); }
+        catch (const std::invalid_argument&) { ++rejected; return; }
+        throw std::runtime_error("accepted invalid paged attention");
+    };
+    reject({tab.ptr,2,pages-1,pages},lengths,ls);
+    reject({tab.ptr,2,pages,pages-1},lengths,ls);
+    reject({tab.ptr,2,pages,INT64_MAX},lengths,ls);
+    reject(t,{len.ptr,1},ls);
+    reject(t,{reinterpret_cast<int32_t*>(y.ptr),2},ls);
+    reject(t,lengths,{l.ptr,{h,2*n}});
+}
+
+template<class T>
+void decode_attention(hipStream_t st) {
+    using namespace hk_ops::attention;
+    constexpr int h=4;
+    buffer<int32_t> cq(vector<int32_t>{0,1,1});
+    constexpr int cases[][4] = {{1,32,2051,1025}, {8,32,2051,1025},
+                                {17,32,2051,1025}, {16,64,129,125}};
+    for (const auto& [page,d,n,valid] : cases) {
+        buffer<T> a(vector<T>(2*h*d,quant<T>(0))), y(vector<T>(2*h*d,quant<T>(NAN)));
+        buffer<float> l(2*h);
+        buffer<int32_t> len(vector<int32_t>{n,0});
+        int pages=(n+page-1)/page;
+        // Written tokens are finite. Only unused tail slots and the spare page are NaN.
+        vector<T> pool((pages+1)*page*d,quant<T>(NAN));
+        std::fill_n(pool.begin(),(n-valid)*d,quant<T>(-50));
+        std::fill(pool.begin()+(n-valid)*d,pool.begin()+n*d,quant<T>(1));
+        buffer<T> kv(pool);
+        vector<int32_t> ids(2*pages,-1);
+        for (int i=0; i<pages; ++i) ids[i]=i;
+        buffer<int32_t> tab(ids);
+        cache_view<T> cache{kv.ptr,pages+1,page,1,d};
+        table_view table{tab.ptr,2,pages,pages};
+        tensor<T> x{a.ptr,{2,1,h,d}}, o{y.ptr,{2,1,h,d}};
+        auto check=[&](int rows) {
+            HK_CHECK(hipStreamSynchronize(st));
+            auto values=y.read();
+            auto logs=l.read();
+            for (int i=0; i<rows*h*d; ++i)
+                if (expand(values[i])!=(i<h*d ? 1 : 0)) throw std::runtime_error("decode output");
+            for (int i=0; i<h; ++i) {
+                if (!(std::abs(logs[i]-std::log(float(valid)))<3e-4f))
+                    throw std::runtime_error("decode window LSE");
+                if (rows==2 && logs[h+i]!=-INFINITY) throw std::runtime_error("decode empty LSE");
+            }
+        };
+        launch_paged(x,cache,cache,o,table,{len.ptr,2},n,true,{valid-1,0},std::nullopt,
+                     {l.ptr,{2,h,1}},st);
+        check(2);
+        ++passed;
+        tensor<T> q{a.ptr,{1,h,d}}, out{y.ptr,{1,h,d}};
+        launch_paged_varlen(q,cache,cache,out,{cq.ptr,3},table,{len.ptr,2},1,n,true,
+                            {valid-1,0},std::nullopt,{l.ptr,{h,1}},st);
+        check(1);
+        ++passed;
+        try { launch_paged(x,cache,cache,o,table,{len.ptr,2},pages*page+1); }
+        catch (const std::invalid_argument&) { ++rejected; continue; }
+        throw std::runtime_error("accepted undersized decode table");
+    }
+}
+
+#ifdef KITTENS_GFX938
+void ocp_attention(hipStream_t st);
+#endif
 } // namespace
 
 int main() try {
@@ -246,6 +393,15 @@ int main() try {
     long_attention<half>(st);
     invalid<bf16>();
     invalid<half>();
+    windows<bf16>(st);
+    windows<half>(st);
+    paged_attention<bf16>(st);
+    paged_attention<half>(st);
+    decode_attention<bf16>(st);
+    decode_attention<half>(st);
+#ifdef KITTENS_GFX938
+    ocp_attention(st);
+#endif
     HK_CHECK(hipStreamDestroy(st));
     std::cout<<"PASS ops="<<passed<<" rejected="<<rejected<<"\n";
     return 0;
@@ -253,3 +409,60 @@ int main() try {
     std::cerr<<e.what()<<"\n";
     return 1;
 }
+
+#ifdef KITTENS_GFX938
+#include "kernels/hcu/attn/fp8.cuh"
+#endif
+
+namespace {
+#ifdef KITTENS_GFX938
+void ocp_attention(hipStream_t st) {
+    using namespace hk_ops::attention;
+    using A=kittens::fp8e4m3;
+    using E=kittens::fp8e5m2;
+    constexpr int b=2, m=4, h=4, d=64, n=1024;
+    buffer<A> q(vector<A>(b*m*h*d,A{})), v(vector<A>(b*n*d,A{0x38}));
+    buffer<E> k(vector<E>(b*n*d,E{}));
+    buffer<float> one(vector<float>{1}), logs(b*m*h);
+    buffer<int> cq(vector<int>{0,m,b*m}), ck(vector<int>{0,n,b*n}), lengths(vector<int>{n,n/2});
+    vector<int> ids(b*n/16);
+    for (size_t i=0;i<ids.size();i++) ids[i]=int(i);
+    buffer<int> pages(ids);
+    buffer<bf16> o(b*m*h*d);
+    descale_view unit{one.ptr,1};
+    fp8_scales s{unit,unit,unit};
+    fp8_view x{q.ptr,{b,m,h,d}}, y{o.ptr,{b,m,h,d}}, k4{k.ptr,{b,n,1,d}}, v4{v.ptr,{b,n,1,d}};
+    fp8_view z{q.ptr,{b*m,h,d}}, t{o.ptr,{b*m,h,d}};
+    fp8_view kp{k.ptr,{b*n/16,16,1,d}}, vp{v.ptr,{b*n/16,16,1,d}};
+    table_view table{pages.ptr,b,n/16,n/16};
+    tensor<float> dense{logs.ptr,{b,h,m}}, packed{logs.ptr,{h,b*m}};
+    auto verify=[&](bool paged,bool var) {
+        HK_CHECK(hipStreamSynchronize(st));
+        for (auto f:o.read()) if (expand(f)!=1.f) throw std::runtime_error("FP8 output");
+        auto a=logs.read();
+        for (int i=0;i<b*h*m;i++) {
+            int batch=var ? (i/m)%b : i/(h*m);
+            float ref=std::log(float(paged && batch ? n/2 : n));
+            if (!(std::abs(a[i]-ref)<3e-4f)) throw std::runtime_error("FP8 LSE");
+        }
+        ++passed;
+        return;
+    };
+    launch_fp8(x,k4,v4,y,s,false,0,{},std::nullopt,dense,st);
+    verify(false,false);
+    launch_varlen_fp8(z,{k.ptr,{b*n,1,d}},{v.ptr,{b*n,1,d}},t,{cq.ptr,3},{ck.ptr,3},
+                      m,n,s,false,{},std::nullopt,packed,st);
+    verify(false,true);
+    launch_paged_fp8(x,kp,vp,y,table,{lengths.ptr,b},n,s,false,{},std::nullopt,dense,st);
+    verify(true,false);
+    launch_paged_varlen_fp8(z,kp,vp,t,{cq.ptr,3},table,{lengths.ptr,b},m,n,s,false,{},std::nullopt,packed,st);
+    verify(true,true);
+    for (descale_view bad : {descale_view{},descale_view{one.ptr,3},descale_view{logs.ptr,1}}) {
+        try { launch_fp8(x,k4,v4,y,{bad,unit,unit},false,0,{},std::nullopt,dense,st); }
+        catch (const std::invalid_argument&) { ++rejected; continue; }
+        throw std::runtime_error("accepted invalid FP8 descale");
+    }
+    return;
+}
+#endif
+} // namespace

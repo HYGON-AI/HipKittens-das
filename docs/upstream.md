@@ -7,11 +7,17 @@
 
 | 上游参考 | 本工程实现 | 适配范围 |
 | --- | --- | --- |
+| `kernels/cdna4/attn/{gqa_backwards,gqa_causal_backwards}/` | [注意力反向](../kernels/hcu/attn/backward.cuh)、[四波协作核](../kernels/hcu/attn/bwd_core.cuh)、[反向绑定](../kernels/hcu/ops_bwd/binding.cpp) | 双架构稠密与打包变长 GQA，支持滑动窗口和四档头维。按查询与键分两次扫描，以 FP32 定序归并替代全局浮点原子累加。图捕获无需临时分配 |
+| 本工程四个前向算子的导数 | [反向聚合入口](../kernels/hcu/ops_bwd/kernel.cuh)、[RoPE](../kernels/hcu/rotary/backward.cuh)、[Softmax](../kernels/hcu/softmax/backward.cuh)、[归一化](../kernels/hcu/layernorm/backward.cuh) | 独立双架构训练模块，支持可选前向统计量、确定性列梯度归约与无外部工作区的图捕获 |
+| `kernels/cdna4/epilogue_fusion/gemm_base.cuh`、`epilogues/`、`ops/` | [动态分块和确定性归并](../kernels/hcu/gemm/epilogue/tile.cuh)、[累加器写回](../kernels/hcu/gemm/epilogue/apply.cuh) | 双架构 BF16/FP16，按行映射成对权重，覆盖逐元素、广播、SwiGLU、两种 RoPE 和独立三输出 QKV。新增 bias，采用 FP32 计算与最近偶数舍入 |
+| `kernels/cdna4/epilogue_fusion/aux_reduce.cuh`、`hk.py`、`tests/` | [C++ 分派](../kernels/hcu/gemm/epilogue/kernel.cuh)、[Python 聚合入口](../kernels/hcu/gemm/epilogue/binding.cpp)、[独立程序](../kernels/hcu/gemm/epilogue/standalone.cpp)、[测试](../kernels/hcu/gemm/epilogue/test.py) | 支持 inv_rms、residual_rms、residual_rms_gamma，尾列按真实宽度归约。图捕获使用调用方提供的 FP32 分块平方和缓冲。全部 15 个操作的形状和公式见 [接口说明](../README.md) |
 | `include/kittens.cuh`、`include/cdna3/includes.cuh`、`kernels/common.mk` | [入口](../include/kittens.cuh)、[构建配置](../make/hcu.mk) | 显式选择 gfx936 或 gfx938，分离纯 HIP 目标和 Python 扩展，检查宏与设备编译目标 |
 | `include/cdna3/common/` | [BF16 和 FP16 类型及转换](../include/hcu/common/base_types.cuh)、[gfx936](../include/hcu/arch/gfx936/intrinsics.cuh)、[gfx938](../include/hcu/arch/gfx938/intrinsics.cuh) | wave64，BF16 和 FP16 标量及成对转换，按目标选择 MMAC 与舍入实现 |
 | `include/cdna3/types/` | [动态全局视图](../include/hcu/types/global/gl.cuh)、[寄存器 tile](../include/hcu/types/register/rt.cuh)、[共享 tile](../include/hcu/types/shared/st.cuh) | 保留坐标、行列布局与分块，64×32 和 32×32 的共享 tile 采用 XOR 地址映射 |
 | `include/cdna3/ops/warp/register/tile/`、`include/cdna4/ops/warp/register/tile/`、`kernels/cdna4/attn/gqa/kernel.cpp` | [矩阵乘累加](../include/hcu/ops/warp/register/tile/mma.cuh)、[布局和类型转换](../include/hcu/ops/warp/register/tile/conversions.cuh)、[行列映射](../include/hcu/ops/warp/register/tile/maps.cuh) | 四种转置组合统一使用 FP32 列布局累加器。布局交换使用原始位，行切片用视图访问。以 [wave 单测](../tests/unit/hcu/wave.cpp) 核对 GQA 中的两段乘法和布局。完整前向见下项 |
-| `kernels/cdna4/attn/gqa`、`kernels/cdna4/attn/gqa_causal` | [注意力前向](../kernels/hcu/attn/kernel.cuh) | 4 个 wave 共享 K/V。[长序列路径](../kernels/hcu/attn/long.cuh) 对 16 B 对齐的 Q/K/V/O、Nkv ≥ 1024、D 为 64/128/256 且单块跨度可表示时使用分段直写与矩阵转置读，其余走通用路径。两条路径均逐块精确重缩放，输出可选 FP32 自然对数 LSE。因果默认左上对齐，右下对齐传 `Nkv-Nq`。快速最大值和 [0,1] 概率 RNE 假定输入、点积及缩放分数有限，只允许内部负无穷掩码，不保证 NaN/Inf 传播或 FP32 溢出行为 |
+| `kernels/cdna4/attn/gqa`、`kernels/cdna4/attn/gqa_causal` | [注意力前向](../kernels/hcu/attn/kernel.cuh) | 4 个 wave 共享 K/V。[长序列路径](../kernels/hcu/attn/long.cuh) 对 16 B 对齐的 Q/K/V/O、Nkv ≥ 1024、D 为 64/128/256 且单块跨度可表示时使用分段直写与矩阵转置读，其余走通用路径。两条路径均逐块精确重缩放，输出可选 FP32 自然对数 LSE。无窗稠密因果默认左上对齐，右下对齐传 `Nkv-Nq`。本地扩展[变长与滑窗](../kernels/hcu/attn/varlen.cuh)，变长按段右下对齐，设备端定位 int32 前缀，窗口按 CTA 裁剪 K 区间。扩展入口按上述对齐与跨度约束，对 D=128/256 或 D=64 且 K 上界 ≥ 256 使用长核。快速最大值和 [0,1] 概率 RNE 假定输入、点积及缩放分数有限，只允许内部负无穷掩码，不保证 NaN/Inf 传播或 FP32 溢出行为 |
+| 本地扩展（双架构） | [分页 KV 注意力](../kernels/hcu/attn/paged.cuh) | C++ `launch_paged` / `launch_paged_varlen`，Python `dispatch_attention_paged` / `dispatch_attention_paged_varlen`。支持四阶连续页池、三阶单 token 页池、按行跨距寻址的 int32 页表与共享只读页。长核按 16 行单页面板直写 LDS。[流式解码](../kernels/hcu/attn/decode.cuh) 覆盖小页、非对齐短查询与打包单 token 等路径。短稠密查询的 D=32/64/128/256 均可用确定性 Split-KV，捕获时不分片 |
+| 本地扩展（gfx938） | [OCP FP8 注意力](../kernels/hcu/attn/fp8.cuh) | 稠密、变长、分页与打包分页的 C++ / Python 前向入口，独立逐张量或逐头反量化，D=64/128/256，分页支持半精度 Q，输出 BF16/FP16 或显式给定比例的 E4M3FN。 |
 | `include/cdna3/common/base_ops.cuh`、`include/cdna{3,4}/types/{register/rv,shared/sv}.cuh` | [基础运算](../include/hcu/common/base_ops.cuh)、[rv](../include/hcu/types/register/rv.cuh)、[sv](../include/hcu/types/shared/sv.cuh) | 以 FP32 计算并按 RNE 写回，支持标量与成对操作，向量长度为 16 的正倍数 |
 | `include/cdna{3,4}/ops/warp/memory/vec/`、`include/cdna{3,4}/ops/warp/register/vec/` | [全局读写](../include/hcu/ops/warp/memory/vec/global_to_register.cuh)、[共享读写](../include/hcu/ops/warp/memory/vec/shared_to_register.cuh)、[转换](../include/hcu/ops/warp/register/vec/conversions.cuh)、[映射](../include/hcu/ops/warp/register/vec/maps.cuh) | 按 wave64 重排三种布局，重复布局只允许唯一 lane 写回，末段排除无效槽 |
 | `include/cdna{3,4}/ops/warp/register/{tile,vec}/reductions.cuh` | [tile 归约](../include/hcu/ops/warp/register/tile/reductions.cuh)、[向量归约](../include/hcu/ops/warp/register/vec/reductions.cuh) | 16 lane 内用 DPP，跨四个象限用 XOR 置换。行列广播和归约兼容寄存器行切片，支持 FP32 统计量 |
@@ -27,7 +33,7 @@ gfx936 使用基础 MMAC。其原生累加布局与公开 `col_l` 不同，GEMM 
 
 FP16 路径在本工程的 BF16 流水线基础上扩展，以 FP32 寄存器累加，使用最近偶数舍入写回。两种类型由同一 Python 扩展按输入类型分派，并共用有界工作区。
 
-GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。gfx938 另提供 OCP 缩放 GEMM。不含分布式算子或训练反向。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
+GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出、FP32 累加的 `A @ Bt.T`。gfx938 另提供 OCP 缩放 GEMM。不含分布式算子。构建命令与调用示例见 [README](../README.md)，接口和算子分别由[单 wave 单测](../tests/unit/hcu/wave.cpp)、[BF16 独立 GEMM](../kernels/hcu/gemm/bf16fp32/standalone.cpp)、[FP16 独立 GEMM](../kernels/hcu/gemm/fp16fp32/standalone.cpp) 及 [BF16 尾块](../kernels/hcu/gemm/bf16fp32/test_tails.py)、[FP16 尾块](../kernels/hcu/gemm/fp16fp32/test_tails.py) 验证。
 
 ## gfx938 的 OCP 8 位片段
 

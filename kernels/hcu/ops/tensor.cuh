@@ -4,6 +4,7 @@
 #pragma once
 #include "kittens.cuh"
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <initializer_list>
@@ -61,22 +62,36 @@ public:
 };
 
 namespace detail {
-template<class T>
-inline bool validate(hipStream_t stream, std::initializer_list<tensor<T>> inputs,
-                     std::initializer_list<tensor<T>> outputs, tensor<float> lse={}) {
-    static_assert(!std::is_same_v<T,float>,"FP32 is reserved for attention LSE");
-    int device;
-    HK_CHECK(hipGetDevice(&device));
-    if (stream) {
-        hipDevice_t owner;
-        HK_CHECK(hipStreamGetDevice(stream,&owner));
-        require(owner==device,"stream device mismatch");
+// A positive entry certifies that this device passed both architecture checks.
+// Pointer bounds, stream ownership and aliasing are always checked per call.
+inline int checked_cu(int device) {
+    static std::atomic<int> units[16]{};
+    if (unsigned(device)<16) {
+        int cu=units[device].load(std::memory_order_acquire);
+        if (cu>0) return cu;
     }
     hipDeviceProp_t prop{};
     HK_CHECK(hipGetDeviceProperties(&prop,device));
     std::string_view arch=prop.gcnArchName;
     require(arch.substr(0,arch.find(':'))==kittens::arch::target && prop.warpSize==64,
             "device architecture mismatch");
+    int cu=prop.multiProcessorCount;
+    require(cu>0,"invalid compute unit count");
+    if (unsigned(device)<16) units[device].store(cu,std::memory_order_release);
+    return cu;
+}
+
+template<class T>
+inline bool validate(hipStream_t stream, std::initializer_list<tensor<T>> inputs,
+                     std::initializer_list<tensor<T>> outputs, tensor<float> lse={}, int device=-1) {
+    static_assert(!std::is_same_v<T,float>,"FP32 is reserved for attention LSE");
+    if (device<0) HK_CHECK(hipGetDevice(&device));
+    if (stream) {
+        hipDevice_t owner;
+        HK_CHECK(hipStreamGetDevice(stream,&owner));
+        require(owner==device,"stream device mismatch");
+    }
+    (void)checked_cu(device);
     bool aligned=true;
     auto check=[&](const auto& t) {
         if (!t) return;

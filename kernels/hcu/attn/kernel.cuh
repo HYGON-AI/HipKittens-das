@@ -62,7 +62,7 @@ struct Pipeline {
     }
 
     template<bool Interior>
-    __device__ void fetch(const Args<T>& p, int b, int hk, int start) {
+    __device__ void fetch(const auto& p, int b, int hk, int start) {
         size_t offset=((size_t(b)*p.nk+start)*p.hk+hk)*D;
 #pragma unroll
         for (int i=0; i<packets; ++i) {
@@ -305,17 +305,227 @@ __global__ __launch_bounds__(threads) void forward(Args<T> p) {
     return;
 }
 
-template<int D, int Q, bool Aligned, class T>
-inline void submit(Args<T> p, int b, hipStream_t stream) {
-    int64_t blocks=int64_t(b)*p.h*((int64_t(p.nq)+4*Q-1)/(4*Q));
+// Windowed and packed launches have a distinct kernel ABI. Keep the dense
+// entry independent of prefix loads, window bounds and their register lifetimes.
+template<class T, int D, int Q, bool Aligned>
+__global__ __launch_bounds__(threads) void forward(WindowArgs<T> p) {
+    using Loader = Pipeline<T,D,Q,Aligned>;
+    using Cache = typename Loader::Cache;
+    constexpr int K=Loader::K;
+    static_assert(sizeof(Cache)==4*K*D && sizeof(Cache)<=65536);
+    __shared__ Cache sm;
+    constexpr int span=4*Q, fold=1;
+    const int nh=p.h, w=__builtin_amdgcn_readfirstlane(warpid());
+    int b,start,head;
+    if (!slice<D>(p,span,nh,b,head,start)) return;
+    int h=head*fold+w%fold;
+    // Union for the loop, intersection for unmasked interior tiles.
+    int last=min(p.nq,start+span)-1;
+    int lo=max(0,start+p.diag_lo);
+    int begin=lo>=p.nk ? p.nk : lo/K*K;
+    int end=min(p.nk,last+p.diag_hi+1);
+    int lower=last+p.diag_lo;
+    int full=max(0,min(p.nk,start+p.diag_hi+1))/K*K;
+    const int hk=h/(p.h/p.hk), first=start+w/fold*Q;
+    rt<T,Q,D> query;
+#pragma unroll
+    for (int i=0; i<Q/16; ++i)
+#pragma unroll
+        for (int j=0; j<D/16; ++j) {
+            int r=first+i*16+laneid()%16, d=j*16+laneid()/16*4;
+            T vals[4]={};
+            if (r<p.nq) {
+                auto x=p.q+((size_t(b)*p.nq+r)*p.h+h)*D+d;
+                __builtin_memcpy(vals,__builtin_assume_aligned(x,Aligned?8:2),8);
+            }
+#pragma unroll
+            for (int s=0; s<4; ++s) query.tiles[i][j].slot(s)=vals[s];
+        }
+
+    using Vec=rv_fl<Q,ortho_l>;
+    rt_fl<D,Q,Acc> o{};
+    Vec m,l;
+    neg_infty(m);
+    zero(l);
+    // Bound live K/V fragments in both D=256 fallback paths.
+    auto consume=[&](int base, auto interior) {
+        // Transposed scores K Q^T. Keep the output in native MMAC slots.
+        rt_fl<K,Q,Acc> raw{};
+#pragma unroll
+        for (int j=0; j<K/16; ++j)
+#pragma unroll
+            for (int d=0; d<D/16; ++d) {
+                rt<T,16,16> key;
+                read_aligned(key,sm.k[d/2],j,d%2);
+#pragma unroll
+                for (int i=0; i<Q/16; ++i) {
+                    auto& f=raw.tiles[j][i];
+                    mma_ABt_base(f,key.tiles[0][0],query.tiles[i][d],f);
+                }
+                if constexpr (D==256) if (d%2) arch::schedule_boundary();
+            }
+        rt_fl<K,Q,col_l> score;
+        columns(score,raw);
+        mul(score,score,p.scale*1.4426950408889634f);
+        if (!decltype(interior)::value || base<lower) {
+            int lane=laneid();
+            asm volatile("" : "+v"(lane));
+#pragma unroll
+            for (int i=0; i<Q/16; ++i) {
+                int q=first+16*i-base+(lane&15);
+                int hi=min(p.nk-base,q+p.diag_hi+1)-4*(lane>>4);
+                int lo=q+p.diag_lo-4*(lane>>4);
+#pragma unroll
+                for (int j=0; j<K/16; ++j)
+#pragma unroll
+                    for (int z=0; z<4; ++z)
+                        if (16*j+z<lo || 16*j+z>=hi) score.tiles[j][i].slot(z)=-INFINITY;
+            }
+        }
+        Vec next,alpha,safe;
+#pragma unroll
+        for (int i=0; i<Q/16; ++i) {
+            float mx=score.tiles[0][i].slot(0);
+#pragma unroll
+            for (int j=0; j<K/16; ++j)
+#pragma unroll
+                for (int s=0; s<4; ++s)
+                    if (j || s) mx=__builtin_fmaxf(mx,score.tiles[j][i].slot(s));
+            mx=__builtin_fmaxf(mx,arch::from_lane(mx,laneid()^32));
+            mx=__builtin_fmaxf(mx,arch::from_lane(mx,laneid()^16));
+            next.slot(i)=__builtin_fmaxf(mx,m.slot(i));
+        }
+#pragma unroll
+        for (int i=0; i<Q/16; ++i) {
+            float a=m.slot(i), z=next.slot(i);
+            safe.slot(i)=z==-INFINITY?0.f:z;
+            alpha.slot(i)=a==z?1.f:exp2f(a-z);
+        }
+        m=next;
+        mul(l,l,alpha);
+        sub_col(score,score,safe);
+        kittens::exp2(score,score);
+        col_sum(l,score,l);
+        rt<T,K,Q,col_l> pn;
+#pragma unroll
+        for (int j=0; j<K/16; ++j)
+#pragma unroll
+            for (int i=0; i<Q/16; ++i)
+#pragma unroll
+                for (int s=0; s<4; s+=2) {
+                    auto& f=score.tiles[j][i];
+                    auto z=probability_pair<T>(f.slot(s),f.slot(s+1));
+                    __builtin_memcpy(&pn.tiles[j][i].data[s/2],&z,4);
+                }
+#ifdef KITTENS_GFX936
+        // Native slot s holds query column 4*s + lane/16.
+#pragma unroll
+        for (int i=0; i<Q/16; ++i)
+#pragma unroll
+            for (int s=0; s<4; ++s) {
+                auto a=arch::from_lane(alpha.slot(i),(laneid()&48)+4*s+(laneid()>>4));
+#pragma unroll
+                for (int d=0; d<D/16; ++d) o.tiles[d][i].slot(s)*=a;
+            }
+#else
+        mul_col(o,o,alpha);
+#endif
+#pragma unroll
+        for (int d=0; d<D/16; ++d) {
+#pragma unroll
+            for (int j=0; j<K/16; ++j) {
+                rt<T,16,16> x;
+                read_aligned(x,sm.v[(d/2)*(K/32)+j/2],d%2,j%2);
+#pragma unroll
+                for (int i=0; i<Q/16; ++i) {
+                    auto& f=o.tiles[d][i];
+                    mma_ABt_base(f,x.tiles[0][0],pn.tiles[j][i],f);
+                }
+            }
+            if constexpr (D==256) if (d%2) arch::schedule_boundary();
+        }
+        return;
+    };
+
+    if (full>begin) {
+        Loader init;
+        init.template fetch<true>(p,b,hk,begin);
+        init.commit(sm);
+        __syncthreads();
+#pragma unroll 1
+        for (int base=begin; base+K<full; base+=K) {
+            Loader next;
+            next.template fetch<true>(p,b,hk,base+K);
+            arch::schedule_boundary();
+            consume(base,std::true_type{});
+            arch::schedule_boundary();
+            __syncthreads();
+            next.commit(sm);
+            __syncthreads();
+        }
+        consume(full-K,std::true_type{});
+        __syncthreads();
+    }
+#pragma unroll 1
+    for (int base=max(begin,full); base<end; base+=K) {
+        Loader now;
+        now.template fetch<false>(p,b,hk,base);
+        now.commit(sm);
+        __syncthreads();
+        consume(base,std::false_type{});
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i=0; i<Q/16; ++i) {
+        int r=first+Vec::index(i,0);
+        float z=l.slot(i);
+        if (p.lse && Vec::writer() && r<p.nq)
+            p.lse[(size_t(b)*p.h+h)*p.ld+r]=z==0?-INFINITY:m.slot(i)*0.6931471805599453f+logf(z);
+        if (z==0) l.slot(i)=1;
+    }
+    rt_fl<D,Q,col_l> co;
+    columns(co,o);
+    rt_fl<Q,D> res;
+    transpose(res,co);
+    div_row(res,res,l);
+#pragma unroll
+    for (int i=0; i<Q/16; ++i)
+#pragma unroll
+        for (int j=0; j<D/16; ++j) {
+            int r=first+16*i+laneid()%16;
+            if (r>=p.nq) continue;
+            T vals[4];
+#pragma unroll
+            for (int s=0; s<4; ++s)
+                vals[s]=base_types::convertor<T,float>::convert(res.tiles[i][j].slot(s));
+            auto out=p.o+((size_t(b)*p.nq+r)*p.h+h)*D+16*j+4*(laneid()/16);
+            if (!(reinterpret_cast<uintptr_t>(p.o)&7)) {
+                __builtin_memcpy(__builtin_assume_aligned(out,8),vals,8);
+            } else {
+#pragma unroll
+                for (int s=0; s<4; ++s) {
+                    out[s]=vals[s];
+                    asm volatile("":::"memory"); // Keep unaligned stores scalar.
+                }
+            }
+        }
+    return;
+}
+
+template<int D, int Q, bool Aligned, class T, template<class> class Params>
+inline void submit(Params<T> p, int b, hipStream_t stream) {
+    int64_t blocks;
+    if constexpr (std::is_same_v<Params<T>,WindowArgs<T>>) blocks=grid(p,4*Q,p.h);
+    else blocks=int64_t(b)*p.h*((int64_t(p.nq)+4*Q-1)/(4*Q));
     hk_ops::detail::require(blocks<=INT_MAX,"attention grid too large");
     forward<T,D,Q,Aligned><<<int(blocks),threads,0,stream>>>(p);
     HK_CHECK(hipGetLastError());
     return;
 }
 
-template<class T>
-inline void dispatch(Args<T> p, int b, int d, bool aligned, bool use_long, hipStream_t stream) {
+template<class T, class Params=Args<T>>
+inline void dispatch(Params p, int b, int d, bool aligned, bool use_long, hipStream_t stream) {
     int nq=p.nq, nk=p.nk;
     bool causal=p.causal;
     if (use_long) {
@@ -381,4 +591,90 @@ inline void launch(tensor<T> q, tensor<T> k, tensor<T> v, tensor<T> out,
         return detail::long_kv::submit<256,32>(p,b,stream);
     return std::get<decltype(&detail::dispatch<T>)>(paths)(p,b,d,aligned,use_long,stream);
 }
+
+namespace detail {
+template<class T>
+inline void submit_window(WindowArgs<T> p, int d, hipStream_t stream) {
+    bool aligned=((uintptr_t(p.q)|uintptr_t(p.k)|uintptr_t(p.v))&15)==0;
+    bool use_long=aligned && !(uintptr_t(p.o)&15) && d!=32 && (d!=64 || p.nk>=256) &&
+        int64_t(p.hk)*16384<=UINT32_MAX;
+    if (use_long && d==256 && p.nq>=512)
+        return long_kv::submit<256,32>(p,p.batch,stream);
+    dispatch<T,WindowArgs<T>>(p,p.batch,d,aligned,use_long,stream);
+}
+} // namespace detail
+
+// Inclusive window around q+causal_offset. Causality always caps the right radius at zero.
+template<class T>
+inline void launch(tensor<T> q, tensor<T> k, tensor<T> v, tensor<T> out, window win,
+                   bool causal=false, int64_t causal_offset=0,
+                   std::optional<float> scale=std::nullopt, tensor<float> lse={},
+                   hipStream_t stream=nullptr) {
+    if (win.left<0 && win.right<0)
+        return launch(q,k,v,out,causal,causal_offset,scale,lse,stream);
+    using hk_ops::detail::require;
+    require(q.rank()==4 && k.rank()==4 && q.matches(out) && k.matches(v),
+            "expected Q/O and K/V pairs in B,N,H,D layout");
+    int b=q.dim(0), nq=q.dim(1), nk=k.dim(1), h=q.dim(2), hk=k.dim(2), d=q.cols();
+    require(b==k.dim(0) && d==k.cols() && h%hk==0,"incompatible attention heads or shapes");
+    require(d==32 || d==64 || d==128 || d==256,"unsupported attention head dimension");
+    require(!lse || ((lse.rank()==3 || (lse.rank()==4 && lse.dim(2)==1)) &&
+            lse.dim(0)==b && lse.dim(1)==h && lse.cols()==nq),"expected LSE [B,H,Nq] or [B,H,1,Nq]");
+    require(nq<=(1<<28) && nk<=(1<<28),"attention index overflow");
+    float factor=scale.value_or(1.f/std::sqrt(float(d)));
+    require(std::isfinite(factor),"attention scale must be finite");
+    hk_ops::detail::validate<T>(stream,{q,k,v},{out},lse);
+    int lo=win.left<0 ? -detail::diagonal_limit : detail::diagonal(causal_offset,-int64_t(win.left));
+    int hi=causal ? detail::diagonal(causal_offset,0) :
+            win.right<0 ? detail::diagonal_limit : detail::diagonal(causal_offset,win.right);
+    detail::WindowArgs<T> p{q.data(),k.data(),v.data(),out.data(),lse.data(),
+        nq,nk,h,hk,causal,false,factor,nullptr,nullptr,b,nq,nk,lo,hi};
+    detail::submit_window(p,d,stream);
+    return;
+}
+
+// Device prefixes are immutable and nondecreasing, starting at zero. Host
+// maxima are bounds, not values to be recovered by synchronizing the stream.
+template<class T>
+inline void launch_varlen(tensor<T> q, std::type_identity_t<kv_view<T>> k,
+                          std::type_identity_t<kv_view<T>> v, tensor<T> out,
+                          prefix_view cu_seqlens_q, prefix_view cu_seqlens_k,
+                          int max_seqlen_q, int max_seqlen_k, bool causal=false,
+                          window win={}, std::optional<float> scale=std::nullopt,
+                          tensor<float> lse={}, hipStream_t stream=nullptr) {
+    using hk_ops::detail::require;
+    require(q.rank()==3 && q.matches(out),"expected packed Q/O [tokens,heads,D]");
+    int tq=q.dim(0), h=q.dim(1), d=q.cols(), tk=k.tokens(), hk=k.heads();
+    require(d==32 || d==64 || d==128 || d==256,"unsupported attention head dimension");
+    require(k.width()==d && v.width()==d && v.tokens()==tk && v.heads()==hk && h%hk==0,
+            "incompatible packed KV or head ratio");
+    require(tq<=(1<<28) && tk<=(1<<28) && max_seqlen_q>0 && max_seqlen_q<=(1<<28) &&
+            max_seqlen_k>=0 && max_seqlen_k<=(1<<28),"invalid sequence bound");
+    require(!lse || (lse.rank()==2 && lse.dim(0)==h && lse.cols()==tq),"expected LSE [H,total_q]");
+    require(cu_seqlens_q.size==cu_seqlens_k.size && cu_seqlens_q.size>=2 &&
+            cu_seqlens_q.size<=(1<<27)+1,"invalid prefix lengths");
+    int batch=int(cu_seqlens_q.size)-1;
+    float factor=scale.value_or(1.f/std::sqrt(float(d)));
+    require(std::isfinite(factor),"attention scale must be finite");
+    int device;
+    HK_CHECK(hipGetDevice(&device));
+    if (tk) hk_ops::detail::validate<T>(stream,{q,k.nonempty(),v.nonempty()},{out},lse);
+    else {
+        hk_ops::detail::validate<T>(stream,{q},{out},lse);
+        for (auto ptr : {k.data(),v.data()})
+            if (ptr) detail::check_extra(ptr,0,device,out,lse);
+    }
+    for (auto x : {cu_seqlens_q,cu_seqlens_k}) {
+        require(uintptr_t(x.data)%alignof(int32_t)==0,"misaligned prefix");
+        detail::check_extra(x.data,x.size*sizeof(int32_t),device,out,lse);
+    }
+    bool reverse=causal && win.left<0 && int64_t(tq)*4>=int64_t(batch)*3*max_seqlen_q;
+    detail::WindowArgs<T> p{q.data(),k.data(),v.data(),out.data(),lse.data(),
+        max_seqlen_q,max_seqlen_k,h,hk,causal,reverse,factor,cu_seqlens_q.data,cu_seqlens_k.data,
+        batch,tq,tk,detail::radius(win.left),causal?0:detail::radius(win.right)};
+    detail::submit_window(p,d,stream);
+    return;
+}
 } // namespace hk_ops::attention
+
+#include "paged.cuh"

@@ -6,6 +6,24 @@
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"
 #include "kernels/hcu/attn/kernel.cuh"
+#include "kernels/hcu/attn/decode.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_FP8_ATTN)
+#include "kernels/hcu/attn/fp8.cuh"
+#endif
+#ifdef KITTENS_GFX938
+namespace hk_ops::attention {
+static_assert(requires(fp8_view x, prefix_view p, table_view t, fp8_scales s) {
+    launch_fp8(x,x,x,x,s);
+    launch_varlen_fp8(x,x,x,x,p,p,16,32,s);
+    launch_paged_fp8(x,x,x,x,t,p,32,s);
+    launch_paged_varlen_fp8(x,x,x,x,p,t,p,16,32,s);
+});
+static_assert(!std::is_constructible_v<fp8_view,float*,std::initializer_list<int64_t>>);
+#ifdef BAD_FP8_ATTN_TYPE
+fp8_view invalid_input{static_cast<int*>(nullptr),{1,2,64}};
+#endif
+} // namespace hk_ops::attention
+#endif
 #ifdef FP16_FIRST
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
@@ -13,6 +31,24 @@
 #include "kernels/hcu/gemm/bf16fp32/kernel.cuh"
 #include "kernels/hcu/gemm/fp16fp32/kernel.cuh"
 #endif
+
+#include "kernels/hcu/gemm/epilogue/kernel.cuh"
+namespace hk_gemm::epilogue {
+static_assert(requires(tensor<bf16> a,tensor<half> b,options<half> o,hipStream_t stream) {
+    launch(op::silu,a,a,a);
+    launch(op::qkv,b,b,b,o,stream);
+});
+static_assert(!std::is_constructible_v<number,bool>);
+#ifdef BAD_EPILOGUE_TYPE
+options<float> bad;
+#endif
+#ifdef BAD_EPILOGUE_MIX
+void test_mixed(tensor<bf16> a,tensor<half> b) {
+    launch(op::silu,a,a,b);
+    return;
+}
+#endif
+} // namespace hk_gemm::epilogue
 
 #if defined(KITTENS_GFX938) || defined(BAD_FP8_GEMM)
 #include "kernels/hcu/gemm/fp8fp32/kernel.cuh"
@@ -30,6 +66,25 @@ static_assert(requires(E4 x, E5 y, hk_gemm::matrix out, Scale s, hipStream_t st)
     hk_fp8::launch(y,x,s,s,s,hk_fp8::group_k::k128_col_a,st);
 });
 #endif
+
+static_assert(requires(hk_ops::tensor<kittens::half> x, hk_ops::tensor<float> lse,
+                       hk_ops::attention::prefix_view p, hk_ops::attention::window win) {
+    hk_ops::attention::launch(x,x,x,x,false,0,std::nullopt,lse,0);
+    hk_ops::attention::launch(x,x,x,x,win,true,1,std::nullopt,lse,nullptr);
+    hk_ops::attention::launch_varlen(x,x,x,x,p,p,1,1);
+    hk_ops::attention::launch_varlen(x,x,x,x,p,p,1,1,true,win,std::nullopt,lse,0);
+    hk_ops::attention::launch_varlen(x,x,x,x,p,p,1,1,false,{},std::nullopt,lse,nullptr);
+});
+
+static_assert(requires(hk_ops::tensor<kittens::bf16> x, hk_ops::tensor<float> lse,
+                       hk_ops::attention::prefix_view p, hk_ops::attention::table_view t) {
+    hk_ops::attention::cache_view<kittens::bf16>{x.data(),1,2,64};
+    hk_ops::attention::cache_view<kittens::bf16>{x.data(),1,16,2,64};
+    hk_ops::attention::launch_paged(x,x,x,x,t,p,16);
+    hk_ops::attention::launch_paged(x,x,x,x,t,p,16,true,{},std::nullopt,lse,0);
+    hk_ops::attention::launch_paged_varlen(x,x,x,x,p,t,p,1,16);
+    hk_ops::attention::launch_paged_varlen(x,x,x,x,p,t,p,1,16,false,{},std::nullopt,lse,nullptr);
+});
 
 void smoke_attention(hk_ops::tensor<kittens::bf16> q, hk_ops::tensor<kittens::bf16> out,
                      hk_ops::tensor<float> lse, hipStream_t stream) {
@@ -286,3 +341,42 @@ __device__ void smoke_fp8(rt_fp8e4m3<16,32>& a, rt_fp8e5m2<16,32>& b, rt_fl<16,1
     return;
 }
 #endif
+
+#include "kernels/hcu/ops_bwd/kernel.cuh"
+namespace hk_ops::backward {
+static_assert(requires(tensor<kittens::bf16> a,tensor<kittens::half> b,norm_options<kittens::half> o) {
+    rotary(a,a,a,a,nullptr);
+    softmax(b,b,b);
+    rmsnorm(a,a,a,a);
+    layernorm(b,b,b,b,o,nullptr);
+});
+static_assert(!std::is_convertible_v<bool,fa::index_arg<int>>);
+static_assert(requires(tensor<kittens::bf16> x,tensor<float> l,hk_ops::attention::prefix_view c) {
+    attention(x,x,x,x,x,l,x,x,x);
+    attention_varlen(x,x,x,x,x,l,x,x,x,c,c,16,16);
+});
+#if defined(BAD_ATTN_BWD_MIX) || defined(BAD_ATTN_BWD_LSE) || defined(BAD_ATTN_BWD_KV)
+void bad_attention(tensor<kittens::bf16> a,tensor<kittens::half> b,tensor<float> l) {
+#if defined(BAD_ATTN_BWD_MIX)
+    attention(a,a,a,a,a,l,a,a,b);
+#elif defined(BAD_ATTN_BWD_LSE)
+    attention(a,a,a,a,a,a,a,a,a);
+#else
+    attention_varlen(a,a,b,b,a,l,a,a,a,{},{},4,4);
+#endif
+    return;
+}
+#endif
+#ifdef BAD_BWD_TYPE
+norm_options<float> bad;
+#endif
+#ifdef BAD_BWD_MIX
+void fail(tensor<kittens::half> a,tensor<kittens::bf16> b) {
+    softmax(a,a,b);
+    return;
+}
+#endif
+#ifdef BAD_BWD_BOOL
+epsilon bad(true);
+#endif
+} // namespace hk_ops::backward

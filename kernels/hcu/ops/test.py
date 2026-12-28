@@ -6,7 +6,8 @@ import math
 
 import torch
 import torch.nn.functional as F
-from tk_ops import dispatch_attention as attention
+from tk_ops import dispatch_attention as attention, dispatch_attention_varlen as varlen
+from tk_ops import dispatch_attention_paged as paged, dispatch_attention_paged_varlen as packed_pages
 from tk_ops import dispatch_layernorm as layer, dispatch_rmsnorm as rms
 from tk_ops import dispatch_rotary as rope, dispatch_softmax as softmax
 
@@ -267,6 +268,58 @@ def concurrent_attention():
     print("PASS attention 4 threads, 8 streams, 2 devices, 10 iterations")
 
 
+def windows(dtype, cross):
+    n, h, d = 64, 6, 64
+    q = torch.zeros((1, n, h, d), device="cuda", dtype=dtype)
+    k = torch.zeros((1, n, 2, d), device=q.device, dtype=dtype)
+    v = torch.arange(n, device=q.device, dtype=dtype).view(1, n, 1, 1).expand_as(k).contiguous()
+    y, z = Guard(q.shape, dtype, 17), Guard((1, h, n), torch.float32, 17)
+    limit = 2**31 - 1
+    for off, left, right, first, last in [
+            (600_000_000, 600_000_000, 0, True, False),
+            (-600_000_000, 0, 600_000_000, False, True),
+            (0, limit, limit, False, False)]:
+        attention(q, k, v, y.value, causal_offset=off, window_left=left, window_right=right, lse=z.value)
+        idx = torch.arange(n, device=q.device)
+        lo, hi = (idx if first else 0), (idx if last else n - 1)
+        y.check(torch.as_tensor((lo + hi) / 2, device=q.device).view(1, -1, 1, 1).expand_as(q))
+        z.check(torch.as_tensor(hi - lo + 1, device=q.device).float().log().expand_as(z.value))
+
+    q, k, v = q[0], k[0], v[0]
+    cq = torch.tensor([0, 0, 17, n], dtype=torch.int32, device=q.device)
+    ck = torch.tensor([0, 5, 5, n], dtype=torch.int32, device=q.device)
+    args = dict(q=q, k=k, v=v, out=y.value[0], cu_seqlens_q=cq, cu_seqlens_k=ck,
+                max_seqlen_q=47, max_seqlen_k=59, lse=z.value[0])
+    varlen(**args, window_left=0, window_right=0)
+    y.check(torch.cat([torch.zeros_like(q[:17]), v[17:].repeat_interleave(3, dim=1)])[None], exact=True)
+    z.check(torch.cat([torch.full_like(z.value[..., :17], -math.inf), torch.zeros_like(z.value[..., 17:])], -1))
+    nil = torch.empty((0, 2, d), device=q.device, dtype=dtype)
+    varlen(q, nil, nil, y.value[0], cq, torch.zeros_like(ck), 47, 0, lse=z.value[0])
+    y.check(torch.zeros_like(y.value), exact=True)
+    z.check(torch.full_like(z.value, -math.inf))
+    bad = [dict(cu_seqlens_q=x) for x in (cq.long(), cq[None], cq.cpu(), cq.repeat(2)[::2],
+                                         torch._neg_view(cq), cq[:1], cq[:3], y.value.flatten()[1:9].view(torch.int32))]
+    bad += [dict(cu_seqlens_k=z.value.view(torch.int32).flatten()[:4]), dict(max_seqlen_q=0),
+            dict(max_seqlen_k=-1), dict(lse=z.value), dict(scale=math.inf), dict(k=k[:1]),
+            dict(k=nil, v=nil.float()), dict(out=q), dict(v=v.transpose(1, 2))]
+    bad += [{name: True} for name in ("max_seqlen_q", "max_seqlen_k", "window_left", "window_right")]
+    if cross:
+        bad += [dict(cu_seqlens_k=ck.to("cuda:1")), dict(k=nil.to("cuda:1"), v=nil)]
+    for overrides in bad:
+        try:
+            varlen(**(args | overrides))
+        except (TypeError, ValueError, RuntimeError):
+            continue
+        raise AssertionError(tuple(overrides))
+    for name in ("causal_offset", "window_left", "window_right"):
+        try:
+            attention(q[None], k[None], v[None], y.value, **{name: False})
+        except TypeError:
+            continue
+        raise AssertionError(name)
+    print("PASS window and packed attention", dtype, "rejected", len(bad) + 3)
+
+
 def reject_attention(dtype, cross):
     q = sample((1, 17, 4, 32), dtype, 24)
     k = sample((1, 33, 2, 32), dtype, 24)
@@ -301,6 +354,132 @@ def reject_attention(dtype, cross):
             assert torch.equal(x.resolve_neg().contiguous().view(torch.int16),
                                old.contiguous().view(torch.int16))
     return len(tests)
+
+
+def decode_attention(dtype):
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    for p, d, n in [(1, 32, 2051), (8, 128, 2079), (17, 256, 1031),
+                    (16, 64, 64), (16, 64, 128), (16, 64, 129), (16, 128, 63), (16, 256, 129)]:
+        pages = (n+p-1)//p
+        width = min(n-1, 1025)
+        for pad in (24, 17):
+            q = sample((2, 1, 4, d), dtype, pad).zero_()
+            cache = sample((pages+1, p, 1, d), dtype, pad).fill_(math.nan)
+            cache.view(-1, d)[:n-width].fill_(-50)
+            cache.view(-1, d)[n-width:n].fill_(1)
+            if p == 1:
+                cache = cache.squeeze(1)
+            ids = ints([list(range(pages)), [-1]*pages])
+            lens = ints([n, 0])
+            y = Guard(q.shape, dtype, pad)
+            gold = torch.zeros_like(q)
+            gold[0].fill_(1)
+            ls = torch.empty((2, 4, 1), device="cuda")
+            args = (q, cache, cache, y.value, ids, lens, n)
+            for _ in range(10):
+                y.value.fill_(math.nan)
+                ls.fill_(math.nan)
+                paged(*args, causal=True, lse=ls, window_left=width-1)
+                y.check(gold, exact=True)
+                assert (ls[0]-math.log(width)).abs().max() < 3e-4 and ls[1].isneginf().all()
+            packed_pages(q[0], cache, cache, y.value[0], ints([0, 1, 1]), ids, lens, 1, n,
+                         causal=True, lse=ls[0], window_left=width-1)
+            y.check(gold, exact=True)
+            for bad, error in [(True, TypeError), (p*pages+1, ValueError)]:
+                try:
+                    paged(*args[:-1], bad)
+                except error:
+                    y.check(gold, exact=True)
+                else:
+                    raise AssertionError("invalid decode bound accepted")
+    print("PASS decode", dtype, "masked KV, dense and packed")
+
+
+def import_order():
+    import subprocess
+    import sys
+
+    check = """
+q = torch.zeros((1, 1, 2, 32), dtype=torch.float16, device='cuda')
+x = q[:, :, :1].contiguous()
+t = torch.zeros((1, 1), device='cuda', dtype=torch.int32)
+fn = tk_ops.dispatch_attention_paged
+del tk_ops._handles
+fn(q, x, x, torch.empty_like(q), t, t[0]+1, 1)
+torch.cuda.synchronize()
+"""
+    for init in ("import tk_ops, sys\nassert 'torch' not in sys.modules\nimport torch",
+                 "import torch, tk_ops"):
+        subprocess.run([sys.executable, "-c", init + check], check=True)
+    print("PASS import order and interpreter shutdown")
+
+
+def paged_attention(dtype, cross):
+    def ints(a):
+        return torch.tensor(a, device="cuda", dtype=torch.int32)
+
+    b, n, h, d = 2, 3, 4, 128
+    q = sample((b, n, h, d), dtype, 24)
+    cache = sample((129, 16, 1, d), dtype, 24)
+    table = ints([list(range(128)) + [-1, -1], [0] + list(range(128, 2, -1)) + [-1, -1, -1]])[:, :128]
+    lengths = ints([2048, 2031])
+    lse = torch.empty((b, h, n), device="cuda")
+    out = Guard(q.shape, dtype, 24)
+    for left in (31, -1):
+        paged(q, cache, cache, out.value, table, lengths, 2048, True, lse=lse, window_left=left)
+        gold = out.value.clone()
+        saved = lse.clone()
+        for _ in range(10):
+            out.value.fill_(math.nan)
+            lse.fill_(math.nan)
+            paged(q, cache, cache, out.value, table, lengths, 2048, True,
+                  lse=lse.unsqueeze(2), window_left=left)
+            out.check(gold, exact=True)
+            assert torch.equal(saved.view(torch.int32), lse.view(torch.int32))
+        for i, count in enumerate((2048, 2031)):
+            rows = cache[table[i, :(count+15)//16].long()].flatten(0, 1)[:count, 0].float()
+            score = q[i].float().transpose(0, 1) @ rows.T / math.sqrt(d)
+            delta = torch.arange(count, device="cuda") - torch.arange(n, device="cuda")[:, None] - count + n
+            score.masked_fill_((delta > 0) | ((left >= 0) & (delta < -left)), -math.inf)
+            ref = (score.softmax(-1) @ rows).transpose(0, 1)
+            assert (out.value[i].float()-ref).norm() < (0.009 if dtype == torch.bfloat16 else 0.002)*ref.norm()
+            torch.testing.assert_close(lse[i], score.logsumexp(-1), atol=3e-4, rtol=0)
+
+    tokens = sample((6, 1, d), dtype, 17)
+    x = sample((6, h, d), dtype, 17)
+    y = Guard(x.shape, dtype, 17)
+    cq = ints([0, 0, 3, 6])
+    packed_pages(x, tokens, tokens, y.value, cq, ints([[-1], [2], [2147483647]]), ints([0, 1, 0]), 3, 1)
+    gold = torch.zeros_like(x)
+    gold[:3] = tokens[2]
+    y.check(gold, exact=True)
+    paged(q, tokens[:0], tokens[:0], out.value, table[:, :0], ints([0, 0]), 0, lse=lse)
+    assert (out.value == 0).all() and lse.isneginf().all()
+
+    def reject(args, kw, error=ValueError):
+        try:
+            paged(*args, **kw)
+        except error:
+            assert (out.value == 0).all() and lse.isneginf().all()
+            return
+        raise AssertionError("invalid page metadata accepted")
+
+    base = [q, cache, cache, out.value, table, lengths, 2048]
+    for i, bad in [(4, table.long()), (4, table[:, ::2]), (4, table[:1].expand_as(table)),
+                   (4, table[:, :-1]), (4, table._neg_view()), (5, lengths.long()),
+                   (5, lengths[:1]), (5, lengths._neg_view()), (6, -1), (1, tokens)]:
+        args = base.copy()
+        args[i] = bad
+        reject(args, {})
+    reject(base, {"lse": lse.view(h, -1)})
+    reject(base[:-1] + [True], {}, TypeError)
+    for name in ("window_left", "window_right"):
+        reject(base, {name: True}, TypeError)
+    if cross:
+        reject(base[:5] + [lengths.to("cuda:1"), 2048], {})
+    print("PASS paged", dtype, "repeat=10")
 
 
 def repeat(dtype):
@@ -376,11 +555,66 @@ def streams(cross):
     return len(pending)
 
 
+
+def ocp_attention(multi):
+    import tk_ops
+    ops = [getattr(tk_ops, "dispatch_attention" + suffix + "_fp8")
+           for suffix in ("", "_varlen", "_paged", "_paged_varlen")]
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
+        for op in ops:
+            try:
+                op()
+            except ValueError as exc:
+                assert "requires gfx938" in str(exc)
+                continue
+            raise AssertionError("unsupported architecture accepted")
+        print("PASS FP8 attention target rejection")
+        return
+    fn = ops[0]
+    e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
+    unit = torch.ones(1, device="cuda")
+    q = torch.zeros(2, 4, 4, 64, device="cuda").to(e4)
+    k = torch.zeros(2, 1024, 1, 64, device="cuda").to(e5)
+    v = torch.ones_like(k.float()).to(e4)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = torch.empty(2, 4, 4, device="cuda")
+    scales = dict(q_scale=unit, k_scale=unit, v_scale=unit)
+    fn(q, k, v, out, lse=lse, **scales)
+    torch.testing.assert_close(lse, torch.full_like(lse, math.log(1024)))
+    assert (out == 1).all()
+    fp = torch.empty_like(q)
+    fn(q, k, v, fp, out_scale=unit * 0.5, **scales)
+    assert (fp.float() == 2).all()
+    bad = [dict(q_scale=None), dict(v_scale=unit.half()), dict(k_scale=unit.expand(2)),
+           dict(q_scale=unit.expand(4)), dict(lse=lse.view(4, 8)), dict(out_scale=unit),
+           dict(window_left=True), dict(causal_offset=False), dict(lse=out.view(torch.float32).flatten()[:32].view_as(lse))]
+    if multi:
+        bad.append(dict(k_scale=unit.to("cuda:1")))
+    calls = [lambda extra=extra: fn(q, k, v, out, **(scales | extra)) for extra in bad]
+    calls += [lambda: fn(q, k, v, fp, **scales),
+              lambda: fn(q.view(torch.float8_e4m3fnuz), k, v, out, **scales),
+              lambda: fn(q.view(torch.float8_e5m2fnuz), k, v, out, **scales),
+              lambda: fn(q[:, ::2], k, v, out, **scales)]
+    for call in calls:
+        try:
+            call()
+        except (TypeError, ValueError):
+            continue
+        raise AssertionError("invalid FP8 call accepted")
+    assert (out == 1).all()
+    print("PASS FP8 attention rejected", len(calls))
+
+
 if __name__ == "__main__":
+    import_order()
     torch.manual_seed(17)
     torch.cuda.set_device(0)
     multi = torch.cuda.device_count() >= 2
+    ocp_attention(multi)
     for dt in (torch.float16, torch.bfloat16):
+        windows(dt, multi)
+        paged_attention(dt, multi)
+        decode_attention(dt)
         print("PASS long attention", dt, long_attention(dt))
         repeat(dt)
         print("PASS attention", dt, sum(attentions(dt, p) for p in (24, 17)),
