@@ -2,6 +2,24 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#include "kernels/hcu/gemm/int8fp32/kernel.cuh"
+#include "kernels/hcu/gemm/int8fp32/quant.cuh"
+
+namespace hk_int8 {
+static_assert(requires(matrix<int8> x, matrix<bf16> b, matrix<int32> z, matrix<float> s) {
+    launch(x,x,z);
+    launch(x,x,b,s,s);
+    launch(x,x,s,s,s,group_k::k128_col_a);
+    dynamic_quant(b,x,s);
+});
+#ifdef BAD_SCALED_INT32
+void invalid(matrix<int8> x, matrix<int32> z, matrix<float> s) { launch(x,x,z,s,s); }
+#elif defined(BAD_RAW_FLOAT)
+void invalid(matrix<int8> x, matrix<float> z) { launch(x,x,z); }
+#elif defined(BAD_QUANT_FP8)
+void invalid(matrix<bf16> x, matrix<float> s, matrix<kittens::fp8e4m3> z) { dynamic_quant(x,z,s); }
+#endif
+} // namespace hk_int8
 #include "kernels/hcu/rotary/kernel.cuh"
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"

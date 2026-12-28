@@ -3,6 +3,17 @@
 
 .DEFAULT_GOAL := all
 include make/hcu.mk
+INT8 := kernels/hcu/gemm/int8fp32
+INT8_HEADERS := $(wildcard $(INT8)/*.cuh) $(wildcard kernels/hcu/gemm/shared/*.cuh)
+standalone: $(OUT)/gemm_int8
+python: $(OUT)/tk_int8.so
+all: $(OUT)/tk_int8.so
+$(OUT)/gemm_int8: $(INT8)/standalone.cpp tests/common/test.hpp $(INT8_HEADERS) $(CONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
+$(OUT)/tk_int8.so: $(INT8)/binding.cpp $(INT8_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
+-include $(OUT)/gemm_int8.d $(OUT)/tk_int8.so.d
+
 FP16 := kernels/hcu/gemm/fp16fp32
 OPS := kernels/hcu/ops
 BWD := kernels/hcu/ops_bwd
@@ -41,13 +52,13 @@ endif
 all: headers unit standalone
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
 $(OUT)/ops: $(OPS)/standalone.cpp $(CONFIG) $(HEADERS) $(OPS_HEADERS) tests/common/test.hpp
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
-$(OUT)/wave: tests/unit/hcu/wave.cpp
+$(OUT)/wave: tests/unit/hcu/wave.cpp tests/unit/hcu/integer.hpp
 $(OUT)/gemm: $(KERNEL)/standalone.cpp $(KERNEL)/kernel.cuh
 $(OUT)/gemm_fp16: $(FP16)/standalone.cpp $(FP16)/kernel.cuh
 $(OUT)/gemm $(OUT)/gemm_fp16: $(GEMM_HEADERS)
@@ -59,6 +70,8 @@ $(OUT)/tk_ops.so: $(OPS)/binding.cpp $(OPS_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 $(OUT)/tk_kernel.so: $(KERNEL)/binding.cpp $(GEMM_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
 check: all python
+	$(OUT)/gemm_int8
+	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(INT8)/test.py
 	$(OUT)/ops_bwd
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(BWD)/test.py
 	$(OUT)/gemm_epilogue
