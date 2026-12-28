@@ -76,8 +76,7 @@ __device__ inline D narrow(float x) {
     return base_types::convertor<D,float>::convert(x);
 }
 
-
-enum class mode { tensor, row, block, column_a, vectors };
+enum class mode { tensor, row, block, column_a, vectors, dynamic };
 struct scales {
     const float *a, *b;
     mode kind;
@@ -131,22 +130,64 @@ __device__ inline void native_store(matrix<T> out,const rt_fl<R,W,L>& z,int row,
 }
 #endif
 
+// Reuse a 16x32 band per wave. On the native layout, XOR the row
+// quadrant into the high bank bit. On col_l, read each four-lane pack
+// as a vector. Both paths emit naturally aligned 16-byte global stores.
+template<class D,int R,int C,class L,class Space>
+__device__ inline void store32(matrix<D> out, const rt<D,R,C,L>& z, int row, int col, Space& sm) {
+    static_assert(sizeof(D)==4 && sizeof(Space)>=8*512*sizeof(uint32_t));
+    __syncthreads();
+    auto* mem=reinterpret_cast<uint32_t*>(&sm)+warpid()*512;
+    const int r=laneid()%16, q=laneid()/16;
+#pragma unroll
+    for (int i=0;i<R/16;++i)
+#pragma unroll
+        for (int j=0;j<C/16;j+=2) {
+#pragma unroll
+            for (int p=0;p<2;++p)
+#pragma unroll
+                for (int s=0;s<4;++s) {
+                    const int bank=16*(native ? q^s : q)+r;
+                    mem[256*p+64*s+bank]=std::bit_cast<uint32_t>(z.tiles[i][j+p].slot(s));
+                }
+            arch::wait_lds();
+#pragma unroll
+            for (int p=0;p<2;++p) {
+                packet v;
+                if constexpr (native) {
+#pragma unroll
+                    for (int l=0;l<4;++l) v[l]=mem[256*p+64*q+16*(l^q)+r];
+                } else {
+                    __builtin_memcpy(&v,__builtin_assume_aligned(mem+256*p+laneid()*4,16),16);
+                }
+                const int u=native ? r : 4*(r/4)+q, c=native ? 4*q : 4*(r%4);
+                auto* dst=&out[{row+16*i+u,col+16*(j+p)+c}];
+                __builtin_memcpy(__builtin_assume_aligned(dst,16),&v,16);
+            }
+            if (i+1<R/16 || j+2<C/16) arch::wait_lds();
+        }
+    return;
+}
+
 template<int M, int N, int BK, bool Grouped, bool Tail=false, bool Split=false,
-         bool Packed=false, int GridGroup=1, bool Double=false, class D,
+         bool Packed=false, int GridGroup=1, int Blocks=1,
+         mode Mode=mode::dynamic, bool Coop=false, class D,
          int Threads=(M==64 ? 256 : 512)>
-__global__ __launch_bounds__(Threads,1)
+__global__ __launch_bounds__(Threads,Blocks)
 void multiply(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
               arch::f32x4* partial, int splits) {
-    constexpr int R=M==256 ? 64 : 32, C=N/2, panels=BK/64;
+    constexpr int R=(M==256 || N==256) ? 64 : 32, C=N>=128 ? 64 : 32, panels=BK/64;
     constexpr bool raw=std::is_same_v<D,int32>;
     static_assert(!Split || (M==64 && N==64 && BK==128 && !Tail));
-    static_assert(!Packed || (!Tail && !Split && !raw && sizeof(D)==2 && M>=128));
+    static_assert(!Packed || (!Tail && !Split && M>=128));
     static_assert(!Grouped || !raw);
     struct storage {
         panel<int8> as[panels][M/64];
         panel<int8> bs[panels][N/64];
     };
-    __shared__ storage sm[Double ? 2 : 1];
+    __shared__ storage sm;
+    __shared__ float cache[M+(Mode==mode::block ? 0 : N)];
+    static_assert(!Coop || Grouped);
     const int m=a.rows(), n=bt.rows(), k=a.cols();
     const int tm=1+(m-1)/M, tn=1+(n-1)/N;
     int t=blockIdx.x, start=0, end=k;
@@ -158,7 +199,7 @@ void multiply(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
     }
     auto [x,y]=hk_gemm::raster<GridGroup>(t,tm,tn);
     const int warp=M==64 ? __builtin_amdgcn_readfirstlane(warpid()) : warpid();
-    const int mi=warp/2*R, ni=warp%2*C;
+    const int mi=warp/(N/C)*R, ni=warp%(N/C)*C;
     const int row=x*M+mi, col=y*N+ni;
     rt_int32<R,C,accum_layout> dot{};
     rt_fl<R,C,accum_layout> sum{};
@@ -172,46 +213,109 @@ void multiply(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
         }
         return;
     };
-    auto commit=[&](int idx) {
+    auto commit=[&](int step) {
+        // One cooperative read of each row/column per block and K group.
+        // The panel barriers already protect these factors across iterations.
+        if constexpr (Coop) {
+            if (BK==128 || step%2==0) {
+                int g=start/128+step/(128/BK);
+                const auto kind=Mode==mode::dynamic ? sc.kind : Mode;
+                const int id=threadIdx.x;
+                if (id<M) {
+                    const int r=x*M+id;
+                    const int64_t idx=kind==mode::column_a ? int64_t(g)*m+r : int64_t(r)*sc.kg+g;
+                    cache[id]=(!Tail || r<m) ? sc.a[idx] : 0.f;
+                }
+                if (kind==mode::vectors && id>=M && id<M+N) {
+                    const int c=y*N+(id-M);
+                    cache[id]=(!Tail || c<n) ? sc.b[int64_t(c)*sc.kg+g] : 0.f;
+                }
+            }
+        }
 #pragma unroll
         for (int p=0; p<panels; ++p) {
-            next_a[p].commit(sm[idx].as[p]);
-            next_b[p].commit(sm[idx].bs[p]);
+            next_a[p].commit(sm.as[p]);
+            next_b[p].commit(sm.bs[p]);
         }
         return;
     };
     const int steps=1+(end-start-1)/BK;
+    auto merge=[&](int g) {
+        int lane=laneid();
+        asm volatile("" : "+v"(lane));
+        const auto kind=Mode==mode::dynamic ? sc.kind : Mode;
+        constexpr int nr=native ? R/16 : R/4, nc=native ? C/4 : C/16;
+        float sa[nr], sb[nc];
+        // Each wave lies inside one weight block. Only G128 varies by column.
+#pragma unroll
+        for (int i=0; i<nr; ++i) {
+            int u=native ? 16*i+lane%16 : 16*(i/4)+4*(lane/16)+i%4;
+            int r=row+u;
+            if constexpr (Coop) sa[i]=cache[mi+u];
+            else {
+                int64_t ai=kind==mode::column_a ? int64_t(g)*m+r : int64_t(r)*sc.kg+g;
+                sa[i]=(!Tail || r<m) ? sc.a[ai] : 0.f;
+            }
+        }
+        if constexpr (Coop && native && Mode==mode::vectors) {
+            // Four columns per lane per 16-column tile. Consume one strip
+            // at a time so its factors die before the next four reads.
+#pragma unroll
+            for (int j=0;j<C/16;++j) {
+                int base=ni+16*j+lane/16;
+                asm volatile("" : "+v"(base));
+                float weights[4];
+#pragma unroll
+                for (int s=0;s<4;++s) weights[s]=cache[M+base+4*s];
+#pragma unroll
+                for (int i=0;i<R/16;++i) {
+                    auto& d=sum.tiles[i][j];
+#pragma unroll
+                    for (int s=0;s<4;++s)
+                        d.slot(s)=__builtin_fmaf(float(dot.tiles[i][j].slot(s)),sa[i]*weights[s],d.slot(s));
+                    asm volatile("" :: "v"(d.slot(0)),"v"(d.slot(1)),"v"(d.slot(2)),"v"(d.slot(3)));
+                    arch::schedule_boundary();
+                }
+            }
+        } else {
+            if (kind==mode::vectors) {
+#pragma unroll
+                for (int j=0;j<nc;++j) {
+                    int v=native ? 16*(j/4)+4*(j%4)+lane/16 : 16*j+lane%16;
+                    int c=col+v;
+                    if constexpr (Coop) sb[j]=cache[M+ni+v];
+                    else sb[j]=(!Tail || c<n) ? sc.b[int64_t(c)*sc.kg+g] : 0.f;
+                }
+            } else sb[0]=sc.b[int64_t(col/128)*sc.kg+g];
+#pragma unroll
+            for (int i=0; i<R/16; ++i)
+#pragma unroll
+                for (int j=0; j<C/16; ++j)
+#pragma unroll
+                    for (int s=0; s<4; ++s) {
+                        auto& dst=sum.tiles[i][j].slot(s);
+                        const float a0=sa[native ? i : i*4+s];
+                        const float b0=kind==mode::vectors ? sb[native ? 4*j+s : j] : sb[0];
+                        dst=__builtin_fmaf(float(dot.tiles[i][j].slot(s)),a0*b0,dst);
+                    }
+        }
+        return;
+    };
     auto consume=[&](int step) {
-        const int idx=Double ? step%2 : 0;
 #pragma unroll
         for (int j=0; j<BK; j+=32) {
             rt_int8<R,32> av;
             rt_int8<C,32> bv;
-            read(av,sm[idx].as[j/64],mi,j%64);
-            read(bv,sm[idx].bs[j/64],ni,j%64);
-            kittens::detail::integer_accumulate(dot,av,bv,dot);
+            read(av,sm.as[j/64],mi,j%64);
+            read(bv,sm.bs[j/64],ni,j%64);
+            if (Grouped && j==0 && (BK==128 || step%2==0)) {
+                rt_int32<R,C,accum_layout> zero{};
+                kittens::detail::integer_accumulate(dot,av,bv,zero);
+            } else kittens::detail::integer_accumulate(dot,av,bv,dot);
         }
         if constexpr (Grouped) {
-            if (BK==128 || step%2==1 || step+1==steps) {
-                const int g=start/128+step/(128/BK);
-#pragma unroll
-                for (int i=0; i<R/16; ++i)
-#pragma unroll
-                    for (int j=0; j<C/16; ++j)
-#pragma unroll
-                        for (int s=0; s<4; ++s) {
-                            int r=row+16*i+row_offset(s), c=col+16*j+col_offset(s);
-                            const int64_t ai=sc.kind==mode::column_a ? int64_t(g)*m+r : int64_t(r)*sc.kg+g;
-                            const int64_t bi=int64_t(sc.kind==mode::vectors ? c : c/128)*sc.kg+g;
-                            float sa=(!Tail || r<m) ? sc.a[ai] : 0.f;
-                            float sb=(!Tail || c<n) ? sc.b[bi] : 0.f;
-                            auto& dst=sum.tiles[i][j].slot(s);
-                            auto& local=dot.tiles[i][j].slot(s);
-                            // abs(local) <= 128*16384, exact in FP32.
-                            dst=__builtin_fmaf(float(local),sa*sb,dst);
-                            local=0;
-                        }
-            }
+            if (BK==128 || step%2==1 || step+1==steps)
+                merge(start/128+step/(128/BK));
         }
         return;
     };
@@ -222,13 +326,10 @@ void multiply(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
     for (int step=1; step<steps; ++step) {
         prefetch(start+step*BK);
         arch::schedule_boundary();
-        if constexpr (Double) commit(step%2);
         consume(step-1);
-        if constexpr (!Double) {
-            arch::schedule_boundary();
-            __syncthreads();
-            commit(0);
-        }
+        arch::schedule_boundary();
+        __syncthreads();
+        commit(step);
         __syncthreads();
     }
     consume(steps-1);
@@ -251,7 +352,9 @@ void multiply(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
                 int r=row+16*i+row_offset(s), c=col+16*j+col_offset(s);
                 if (Tail && (r>=m || c>=n)) continue;
                 int v=dot.tiles[i][j].slot(s);
-                if constexpr (raw) out[{r,c}]=v;
+                if constexpr (raw) {
+                    if constexpr (!Packed) out[{r,c}]=v;
+                }
                 else {
                     auto& f=sum.tiles[i][j].slot(s);
                     if constexpr (!Grouped)
@@ -259,7 +362,9 @@ void multiply(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
                     if constexpr (!Packed) out[{r,c}]=narrow<D>(f);
                 }
             }
-    if constexpr (Packed) {
+    if constexpr (Packed && raw) store32(out,dot,row,col,sm);
+    else if constexpr (Packed && sizeof(D)==4) store32(out,sum,row,col,sm);
+    else if constexpr (Packed) {
 #ifdef KITTENS_GFX936
         native_store(out,sum,row,col,sm);
 #else

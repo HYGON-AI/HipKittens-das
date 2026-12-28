@@ -23,9 +23,10 @@ template<bool Grouped, class D>
 inline void dispatch(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
                      int tiles, hipStream_t stream) {
     const int m=a.rows(), n=bt.rows(), k=a.cols();
-    auto run=[&]<int M, int N, int BK, bool Tail=false, bool Packed=false, int G=1>() {
+    auto run=[&]<int M, int N, int BK, bool Tail=false, bool Packed=false, int G=1,
+                 mode Kind=mode::dynamic, bool Coop=Grouped>() {
         const int grid=tiles/((M/64)*(N/64));
-        multiply<M,N,BK,Grouped,Tail,false,Packed,G><<<grid,M==64 ? 256 : 512,0,stream>>>(
+        multiply<M,N,BK,Grouped,Tail,false,Packed,G,1,Kind,Coop><<<grid,M==64 ? 256 : 512,0,stream>>>(
             a,bt,out,sc,nullptr,1);
         HK_CHECK(hipGetLastError());
         return;
@@ -38,7 +39,7 @@ inline void dispatch(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
         const int splits=std::min({16,256/tiles,k/512});
         Lease lease(stream,tiles*splits);
         using Part=std::conditional_t<Grouped,float,int32>;
-        multiply<64,64,128,Grouped,false,true><<<tiles*splits,256,0,stream>>>(
+        multiply<64,64,128,Grouped,false,true,false,1,1,mode::dynamic,Grouped><<<tiles*splits,256,0,stream>>>(
             a,bt,matrix<Part>{},sc,lease.data(),splits);
         HK_CHECK(hipGetLastError());
         reduce<Grouped><<<tiles,256,0,stream>>>(out,sc,lease.data(),splits);
@@ -46,16 +47,23 @@ inline void dispatch(matrix<int8> a, matrix<int8> bt, matrix<D> out, scales sc,
         lease.release();
         return;
     }
-    if constexpr (!Grouped) {
-        if (m%128==0 && n%128==0 && tiles>=256) {
-            if constexpr (sizeof(D)==2) {
-                if (uintptr_t(out.raw_ptr)%16==0) {
-                    if (m%256==0 && tiles>=1024)
-                        return run.template operator()<256,128,64,false,true>();
-                    return run.template operator()<128,128,64,false,true>();
-                }
+    if (m%128==0 && n%128==0 && tiles>=256) {
+        const bool aligned=uintptr_t(out.raw_ptr)%16==0;
+        if constexpr (Grouped) {
+            if (aligned) {
+                if (sc.kind==mode::block)
+                    return run.template operator()<128,128,64,false,true,8,mode::block>();
+                if (sc.kind==mode::column_a)
+                    return run.template operator()<128,128,64,false,true,8,mode::column_a,false>();
+                return run.template operator()<128,128,64,false,true,8,mode::vectors>();
             }
-            return run.template operator()<128,128,64,false,false,8>();
+        } else {
+            if (!aligned) return run.template operator()<128,128,64,false,false,8>();
+            if (m%256==0 && tiles>=1024)
+                return run.template operator()<256,128,64,false,true,4>();
+            if (k%128==0)
+                return run.template operator()<128,128,128,false,true,4>();
+            return run.template operator()<128,128,64,false,true,4>();
         }
     }
     if (k%128==0) return run.template operator()<64,64,128>();
