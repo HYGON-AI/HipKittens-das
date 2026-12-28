@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #pragma once
-#include "matrix.cuh"
+#include "decode.cuh"
 #include "workspace.cuh"
 #include <optional>
 
@@ -35,10 +35,25 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
     HK_CHECK(hipStreamIsCapturing(opt.stream,&status));
     bool aligned=(uintptr_t(p.q)|uintptr_t(p.kv)|uintptr_t(p.o))%8==0;
     int m=(!aligned || p.nk<=8 || (p.h<8 && p.nq==1)) ? 4 : p.h>=32 ? 32 : 16;
+    bool fast=m!=4 && !p.cq && p.page && p.nq==1 && opt.window_left<0 &&
+              p.shift>=0 && p.pages<=INT_MAX/p.page && fq==fk && fk==fo && fq<2 &&
+              (uintptr_t(p.q)|uintptr_t(p.kv)|uintptr_t(p.o))%16==0;
     int n=blocks(p,m);
+    if (fast && m==32 && int64_t(n)*std::clamp(p.nk/64,1,64)<cu) {
+        m=16;
+        n=blocks(p,m);
+    }
     if (status==hipStreamCaptureStatusNone && n<2*cu) {
-        int target=1+(2*cu-1)/n;
-        p.splits=std::max(1,std::min({64,target,p.nk/(m==4 ? 32 : 128)}));
+        if (fast) {
+            // Whole rounds of blocks avoid an almost empty final round.
+            // The scan shrinks as 1/s, while the ordered join grows as s.
+            int target=(m==16 ? 2 : 1)*(cu/n);
+            int balance=int(std::sqrt(double(p.nk)/4.0));
+            p.splits=std::max(1,std::min({64,target,p.nk/64,balance}));
+        } else {
+            int target=1+(2*cu-1)/n;
+            p.splits=std::max(1,std::min({64,target,p.nk/(m==4 ? 32 : 128)}));
+        }
     }
     p.splits=bounded_splits(p,p.splits);
     std::optional<split_lease> mem;
@@ -51,7 +66,15 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
             0xff800000u,size_t(p.active_tq)*p.h*p.splits,opt.stream));
     }
     dim3 grid(n,p.splits);
-    if (m==4) stream_forward<4><<<grid,64,0,opt.stream>>>(p);
+    if (fast) {
+        if (fq==0) {
+            if (m==16) decode::forward<bf16,1><<<grid,256,0,opt.stream>>>(p);
+            else decode::forward<bf16,2><<<grid,256,0,opt.stream>>>(p);
+        } else {
+            if (m==16) decode::forward<half,1><<<grid,256,0,opt.stream>>>(p);
+            else decode::forward<half,2><<<grid,256,0,opt.stream>>>(p);
+        }
+    } else if (m==4) stream_forward<4><<<grid,64,0,opt.stream>>>(p);
 #ifdef KITTENS_GFX938
     else if (fq>=2) {
         if (m==32) matrix_forward<half,32,16,4,true><<<grid,256,0,opt.stream>>>(p);

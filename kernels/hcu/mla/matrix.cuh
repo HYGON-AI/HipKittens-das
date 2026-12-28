@@ -172,14 +172,23 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
         high[i]=seq.clip(seq.hi+row/p.h);
     }
     __shared__ F4 partial[Waves][J][I][64];
+    // Start the following page lookup before the current tile's two
+    // products. Keep the token test ahead of any page-table access.
+    auto lookup=[&](int base,int j) -> int64_t {
+        int k=16*j+r;
+        return k<end-base ? seq.address(p,base+k) : -1;
+    };
+    int64_t rows[J];
+#pragma unroll
+    for (int j=0;j<J;++j) rows[j]=lookup(first,j);
 #pragma unroll 1
     for (int base=first;base<end;base+=min(K,end-base)) {
         panel<T,Waves,Native> key[J];
         unsigned valid[J];
 #pragma unroll
         for (int j=0;j<J;++j) {
-            int k=16*j+r;
-            int64_t id=k<end-base ? seq.address(p,base+k) : -1;
+            int64_t id=rows[j];
+            rows[j]=lookup(base+min(K,end-base),j);
             valid[j]=unsigned(__ballot(id>=0));
             key[j].load(p.kv,id,p.fk,w,u);
         }

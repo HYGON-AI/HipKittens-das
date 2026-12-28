@@ -5,6 +5,7 @@
 #include "kittens.cuh"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <stdexcept>
 #include <array>
 #include <climits>
@@ -125,7 +126,7 @@ struct args {
     const int *cq,*ck,*table,*length;
     const float *sq,*sk,*sv,*so;
     float *lse,*part;
-    int b,h,nq,nk,tq,active_tq,tk,page,pages,pitch,iq,io,fq,fk,fo,splits;
+    int b,h,nq,nk,tq,active_tq,tk,page,shift,pages,pitch,iq,io,fq,fk,fo,splits;
     int64_t lo,hi;
     float scale;
 };
@@ -162,6 +163,7 @@ inline args prepare(storage q,storage k,storage o,int fq,int fk,int fo,
                 k.matches({p.pages,p.page,1,576})),"expected cache [pages,P,(1),576]");
         require(tab.rank==2 && tab.d[0]==p.b && int64_t(tab.d[1])*p.page>=p.nk &&
                 len.matches({p.b}) && (!p.nk || p.pages),"invalid page table, pool or lengths");
+        p.shift=std::has_single_bit(unsigned(p.page)) ? std::countr_zero(unsigned(p.page)) : -1;
         p.pitch=tab.pitch ? tab.pitch : tab.d[1];
     } else if (packed) {
         p.tk=k.d[0]; p.nk=idx.max_k;

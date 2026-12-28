@@ -11,7 +11,7 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-for header in mla/{common,workspace,stream,matrix,kernel} gemm/int8fp32/{common,tile,quant} ops_bwd/common ops_bwd/workspace rotary/backward softmax/backward layernorm/backward attn/bwd_core attn/backward ops_bwd/kernel ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/varlen attn/long attn/kernel attn/paged attn/decode gemm/epilogue/{apply,tile,kernel}; do
+for header in mla/{common,workspace,stream,matrix,decode,kernel} gemm/int8fp32/{common,tile,quant} ops_bwd/common ops_bwd/workspace rotary/backward softmax/backward layernorm/backward attn/bwd_core attn/backward ops_bwd/kernel ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/varlen attn/long attn/kernel attn/paged attn/decode gemm/epilogue/{apply,tile,kernel}; do
     echo "#include \"kernels/hcu/$header.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent $header"
