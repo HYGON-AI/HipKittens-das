@@ -10,7 +10,7 @@ namespace detail {
 // the requested component is a property of the destination lane.
 template<class T>
 __device__ inline T vector_peer(T x, int lane) {
-    using U = std::conditional_t<sizeof(T)==2,uint16_t,uint32_t>;
+    using U = std::conditional_t<sizeof(T)==1,uint8_t,std::conditional_t<sizeof(T)==2,uint16_t,uint32_t>>;
     return std::bit_cast<T>(U(arch::shuffle_word(std::bit_cast<U>(x),lane)));
 }
 

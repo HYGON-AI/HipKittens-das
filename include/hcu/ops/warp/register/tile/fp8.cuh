@@ -3,7 +3,6 @@
 
 #pragma once
 #include "conversions.cuh"
-#ifdef KITTENS_GFX938
 namespace kittens {
 namespace detail {
 // Return the fragment with the given 16-element outer index and K block.
@@ -13,24 +12,32 @@ __device__ inline auto& fp8_block(R& x, int outer, int k) {
     else return x.tiles[k][outer];
 }
 
+template<byte_value T, bool Sat>
+__device__ inline T encode_byte(float f) {
+#ifdef KITTENS_GFX938
+    if constexpr (fp8_value<T>) return arch::encode_fp8<T,Sat>(f);
+#endif
+    return base_types::convertor<T,float>::convert(f);
+}
+
 // One 8-byte lane spans half of a 16-wide fragment. Moving between
 // fragment sizes changes which quadrant owns each group of four values.
-template<bool Sat, fp8_value T, class S>
+template<bool Sat, byte_value T, class S>
 __device__ inline uint32_t pack_four(const S& src) {
     uint32_t word = 0;
 #pragma unroll
     for (int i=0; i<4; ++i) {
         float f = base_types::convertor<float,typename S::T>::convert(src.slot(i));
-        word |= uint32_t(arch::encode_fp8<T,Sat>(f).bits) << (8*i);
+        word |= uint32_t(std::bit_cast<uint8_t>(encode_byte<T,Sat>(f))) << (8*i);
     }
     return word;
 }
 
-template<fp8_value T, class D>
+template<byte_value T, class D>
 __device__ inline void unpack_four(D& dst, uint32_t word) {
 #pragma unroll
     for (int i=0; i<4; ++i)
-        dst.slot(i) = base_types::convertor<typename D::T,T>::convert(T{uint8_t(word >> (8*i))});
+        dst.slot(i) = base_types::convertor<typename D::T,T>::convert(std::bit_cast<T>(uint8_t(word >> (8*i))));
     return;
 }
 
@@ -46,16 +53,16 @@ __device__ inline void fp8_copy(D& dst, const S& src) {
     for (int i=0; i<(row ? D::rows : D::cols)/16; ++i)
 #pragma unroll
         for (int k=0; k<(row ? D::cols : D::rows)/32; ++k) {
-            if constexpr (fp8_value<X> && fp8_value<Y>) {
+            if constexpr (byte_value<X> && byte_value<Y>) {
                 auto& d = fp8_block(dst,i,k);
                 const auto& s = fp8_block(src,i,k);
                 if constexpr (std::is_same_v<X,Y>) d = s;
                 else {
 #pragma unroll
                     for (int j=0; j<8; ++j)
-                        d.slot(j) = arch::encode_fp8<X,Sat>(arch::decode_fp8(s.slot(j)));
+                        d.slot(j) = encode_byte<X,Sat>(base_types::convertor<float,Y>::convert(s.slot(j)));
                 }
-            } else if constexpr (fp8_value<X>) {
+            } else if constexpr (byte_value<X>) {
                 auto& d = fp8_block(dst,i,k);
                 uint32_t words[2];
                 const auto a = pack_four<Sat,X>(fp8_block(src,i,2*k));
@@ -85,7 +92,7 @@ __device__ inline void fp8_copy(D& dst, const S& src) {
 } // namespace detail
 
 template<class D, class S>
-requires (fp8_value<typename detail::reg<D>::T> || fp8_value<typename S::T>) &&
+requires (byte_value<typename detail::reg<D>::T> || byte_value<typename S::T>) &&
          requires(D& d,const S& s) { d.tiles[0][0]; s.tiles[0][0]; }
 __device__ inline void copy(D&& dst, const S& src) {
     detail::fp8_copy<true>(dst,src);
@@ -101,9 +108,9 @@ __device__ inline void copy_nonsat(D&& dst, const S& src) {
 
 // A 32x32 square contains two fragments in either layout. Each pass
 // exchanges one byte without ever interpreting its floating-point value.
-template<fp8_value T, int R, int C, class L>
+template<byte_value T, int R, int C, class L>
 __device__ inline void swap_layout(rt<T,R,C,detail::opposite<L>>& dst, const rt<T,R,C,L>& src) {
-    static_assert(R%32==0 && C%32==0, "FP8 layout exchange requires multiples of 32");
+    static_assert(R%32==0 && C%32==0, "Byte layout exchange requires multiples of 32");
     const int r = laneid()%16, q = laneid()/16;
     constexpr bool row = std::is_same_v<L,row_l>;
 #pragma unroll
@@ -133,21 +140,20 @@ __device__ inline void swap_layout(rt<T,R,C,detail::opposite<L>>& dst, const rt<
     return;
 }
 
-template<fp8_value T, int R, int C, class L>
+template<byte_value T, int R, int C, class L>
 __device__ inline void transpose_sep(rt<T,C,R,L>& dst, const rt<T,R,C,L>& src) {
-    static_assert(R%32==0 && C%32==0, "FP8 transpose_sep requires multiples of 32");
+    static_assert(R%32==0 && C%32==0, "Byte transpose_sep requires multiples of 32");
     rt<T,C,R,detail::opposite<L>> tmp;
     transpose(tmp,src);
     swap_layout(dst,tmp);
     return;
 }
-template<fp8_value T, int R, int C, class L>
+template<byte_value T, int R, int C, class L>
 __device__ inline auto& transpose_inplace(rt<T,R,C,L>& tile) {
-    static_assert(R==C && R%32==0, "FP8 in-place transpose requires a square multiple of 32");
+    static_assert(R==C && R%32==0, "Byte in-place transpose requires a square multiple of 32");
     rt<T,R,C,L> tmp;
     transpose_sep(tmp,tile);
     tile = tmp;
     return tile;
 }
 } // namespace kittens
-#endif

@@ -9,7 +9,7 @@ template<class Value, int Rows, int Cols, class Layout = ducks::st_layout::row>
 struct alignas(16) st {
     using dtype = Value;
     using layout = Layout;
-    static_assert((fp8_value<Value> || std::is_same_v<Value,bf16> || std::is_same_v<Value,half>) &&
+    static_assert((integer_value<Value> || fp8_value<Value> || std::is_same_v<Value,bf16> || std::is_same_v<Value,half>) &&
                   std::is_same_v<layout,ducks::st_layout::row>);
     static_assert(Rows > 0 && Cols > 0 && Rows%16 == 0 && Cols%16 == 0);
     static constexpr int rows = Rows, cols = Cols;
@@ -18,9 +18,9 @@ struct alignas(16) st {
 
     __host__ __device__ static constexpr int index(int j) {
         // XOR row bits [3:1] into the 8-byte group within a 64-byte row.
-        if constexpr (!fp8_value<Value> && Cols == 32 && (Rows == 64 || Rows == 32))
+        if constexpr (sizeof(Value)==2 && Cols == 32 && (Rows == 64 || Rows == 32))
             return j ^ ((j >> 4) & 0x1c);
-        if constexpr (fp8_value<Value> && Cols==64) return j ^ ((j >> 4) & 56);
+        if constexpr (byte_value<Value> && Cols==64) return j ^ ((j >> 4) & 56);
         return j;
     }
     __device__ Value at(int r, int c) const {

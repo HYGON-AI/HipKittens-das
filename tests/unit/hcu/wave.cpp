@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "tests/common/test.hpp"
+#include "integer.hpp"
 using namespace test;
 
 void test_host_bf16() {
@@ -1711,6 +1712,14 @@ void check() {
 #endif
 
 int main() try {
+    integer_tests::check<int8>();
+    integer_tests::check<uint8>();
+    integer_tests::check<int32>();
+    using cv = base_types::convertor<int8,float>;
+    if (cv::convert(2.5f)!=2 || cv::convert(-3.5f)!=-4 || cv::convert(NAN)!=0 ||
+        cv::convert(INFINITY)!=127 || cv::convert(-INFINITY)!=-128)
+        throw std::runtime_error("integer rounding");
+    std::cout<<"PASS integer MMA=8 panel=3 layout=3 vector=3\n";
 #ifdef KITTENS_GFX938
     fp8_tests::check<fp8e4m3>();
     fp8_tests::check<bf8>();

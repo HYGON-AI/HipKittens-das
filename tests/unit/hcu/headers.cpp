@@ -101,6 +101,9 @@ void smoke_gemm(hk_gemm::matrix a, hk_gemm::matrix b, hk_gemm::matrix c,
 }
 
 using namespace kittens;
+static_assert(sizeof(rt_int8<16,32>)==8 && sizeof(rt_uint8<32,16,col_l>)==8);
+static_assert(sizeof(rt_int32<16,16,col_l>)==16 && sizeof(st<int8,64,64>)==4096);
+static_assert(sizeof(rv<uint8,16,align_l>)==4 && sizeof(sv<int32,16>)==64);
 using view = gl<bf16,-1,-1,-1,-1>;
 using half_view = gl<half,-1,-1,-1,-1>;
 static_assert(std::is_same_v<rt_hf<16,16>::dtype,half_2>);
@@ -119,7 +122,28 @@ __global__ void smoke_half(half_view a, half_view bt, half_view out) {
 __global__ void smoke(view a, view bt, view out) {
     (void)a; (void)bt; (void)out; // Negative branches use only a subset.
 #if defined(BAD_TYPE)
-    rt<int,16,16,row_l> invalid;
+    rt<double,16,16,row_l> invalid;
+    (void)invalid;
+#elif defined(BAD_BYTE_ROW)
+    rt_int8<16,16> invalid;
+    (void)invalid;
+#elif defined(BAD_BYTE_COL)
+    rt_uint8<16,32,col_l> invalid;
+    (void)invalid;
+#elif defined(BAD_BYTE_SIGN)
+    rt_int32<16,16,col_l> d{};
+    mma_ABt(d,rt_int8<16,32>{},rt_uint8<16,32>{},d);
+#elif defined(BAD_BYTE_ACC)
+    rt_fl<16,16,col_l> d{};
+    mma_ABt(d,rt_int8<16,32>{},rt_int8<16,32>{},d);
+#elif defined(BAD_INTEGER_STORE)
+    rt_int32<16,16,detail::mmac_native_l> d{};
+    store(out,d,{0,0});
+#elif defined(BAD_INTEGER_MMA)
+    rt_int32<16,16,detail::mmac_native_l> d{};
+    mma_ABt(d,rt_int8<16,32>{},rt_int8<16,32>{},d);
+#elif defined(BAD_BYTE_NATIVE)
+    rt_int8<16,32,detail::mmac_native_l> invalid;
     (void)invalid;
 #elif defined(BAD_NATIVE_STORE)
     rt_fl<16,16,detail::mmac_native_l> x;
