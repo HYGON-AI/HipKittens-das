@@ -3,6 +3,16 @@
 
 .DEFAULT_GOAL := all
 include make/hcu.mk
+MLA := kernels/hcu/mla
+MLA_HEADERS := $(wildcard $(MLA)/*.cuh) kernels/hcu/gemm/shared/workspace.cuh
+standalone: $(OUT)/attn_mla
+python: $(OUT)/tk_mla.so
+$(OUT)/attn_mla: $(MLA)/standalone.cpp tests/common/test.hpp $(MLA_HEADERS) $(CONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
+$(OUT)/tk_mla.so: $(MLA)/binding.cpp $(MLA_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
+-include $(OUT)/attn_mla.d $(OUT)/tk_mla.so.d
+
 INT8 := kernels/hcu/gemm/int8fp32
 INT8_HEADERS := $(wildcard $(INT8)/*.cuh) $(wildcard kernels/hcu/gemm/shared/*.cuh)
 standalone: $(OUT)/gemm_int8
@@ -51,7 +61,7 @@ endif
 all: headers unit standalone
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(MLA_HEADERS) $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
@@ -69,6 +79,8 @@ $(OUT)/tk_ops.so: $(OPS)/binding.cpp $(OPS_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 $(OUT)/tk_kernel.so: $(KERNEL)/binding.cpp $(GEMM_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
 check: all python
+	$(OUT)/attn_mla
+	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(MLA)/test.py
 	$(OUT)/gemm_int8
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(INT8)/test.py
 	$(OUT)/ops_bwd

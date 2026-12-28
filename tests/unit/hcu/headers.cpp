@@ -2,6 +2,34 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#include "kernels/hcu/mla/kernel.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_MLA_HEADER)
+#include "kernels/hcu/mla/fp8.cuh"
+#endif
+namespace hk_mla {
+static_assert(requires(view<kittens::bf16> x,view<int> t,options o) {
+    launch(x,x,x,o);
+    launch_varlen(x,x,x,t,t,1,1);
+    launch_paged(x,x,x,t,t,1);
+    launch_paged_varlen(x,x,x,t,t,t,1,1);
+});
+#ifdef BAD_MLA_MIX
+void invalid(view<kittens::bf16> x,view<kittens::half> y) { launch(x,x,y); }
+#elif defined(BAD_MLA_TYPE)
+void invalid(view<float> x) { launch(x,x,x); }
+#elif defined(KITTENS_GFX938)
+static_assert(requires(view<kittens::fp8e4m3> x,view<kittens::bf8> y,view<int> t,
+                       view<kittens::half> z,scales s) {
+    launch_fp8(x,y,z,s);
+    launch_varlen_fp8(z,y,x,t,t,1,1,s);
+    launch_paged_fp8(y,x,x,t,t,1,s);
+    launch_paged_varlen_fp8(z,x,z,t,t,t,1,1,s);
+});
+#ifdef BAD_MLA_FP8_OUT
+void invalid(view<kittens::bf8> x,scales s) { launch_fp8(x,x,x,s); }
+#endif
+#endif
+} // namespace hk_mla
 #include "kernels/hcu/gemm/int8fp32/kernel.cuh"
 #include "kernels/hcu/gemm/int8fp32/quant.cuh"
 
