@@ -86,17 +86,19 @@ __global__ __launch_bounds__(512,1) void dual(const T* x,F* y,F* yt,float* sy,fl
     return;
 }
 
-template<fp8_value F>
+template<bool TensorScale,fp8_value F>
 __device__ inline void quant_full(float (&v)[8],F* dst,size_t row,size_t col,size_t n,
-                                  float* scales,size_t group) {
-    float peak=0;
+                                  float* scales,size_t group,float s) {
+    if constexpr (!TensorScale) {
+        float peak=0;
 #pragma unroll
-    for (int j=0;j<8;++j)
-        if (__builtin_isfinite(v[j])) peak=fmaxf(peak,fabsf(v[j]));
-    peak=reduce<true,16>(peak);
-    constexpr float cap=std::is_same_v<F,bf8> ? 57344.f : 448.f;
-    float s=peak>0 ? fmaxf(peak/cap,0x1p-126f) : 1.f;
-    if (col%128==0) scales[row*(n/128)+group]=s;
+        for (int j=0;j<8;++j)
+            if (__builtin_isfinite(v[j])) peak=fmaxf(peak,fabsf(v[j]));
+        peak=reduce<true,16>(peak);
+        constexpr float cap=std::is_same_v<F,bf8> ? 57344.f : 448.f;
+        s=peak>0 ? fmaxf(peak/cap,0x1p-126f) : 1.f;
+        if (col%128==0) scales[row*(n/128)+group]=s;
+    }
     using bytes=unsigned char __attribute__((ext_vector_type(8)));
     bytes result{};
 #pragma unroll
@@ -112,9 +114,17 @@ __device__ inline int packed_slot(int r,int c) {
     return (r*2+(c%8)/4)*32+((r>>3)^(c>>3))+16*((r^(c>>1))&1);
 }
 
-template<narrow T,fp8_value F>
+template<narrow T,fp8_value F,bool TensorScale>
 __global__ __launch_bounds__(512,1) void dual_full(const T* x,F* y,F* yt,float* sy,float* st,
-                                                  size_t m,size_t n) {
+                                                  size_t m,size_t n,const float* tensor) {
+    float scale=1;
+    if constexpr (TensorScale) {
+        scale=*tensor;
+        if (!blockIdx.x && !threadIdx.x) {
+            if (sy) *sy=scale;
+            *st=scale;
+        }
+    }
     __shared__ volatile unsigned buffer[128*64];
     int a=threadIdx.x/16,b=threadIdx.x%16*8;
     size_t cols=n/128;
@@ -137,7 +147,7 @@ __global__ __launch_bounds__(512,1) void dual_full(const T* x,F* y,F* yt,float* 
             float v[8];
 #pragma unroll
             for (int j=0;j<8;++j) v[j]=float(__builtin_bit_cast(T,uint16_t(batch[h][j/2]>>(16*(j%2)))));
-            quant_full(v,y,r+a+h*NT/16,c+b,n,sy,c/128);
+            quant_full<TensorScale>(v,y,r+a+h*NT/16,c+b,n,sy,c/128,scale);
         }
         __syncthreads();
 #pragma unroll 1
@@ -149,28 +159,51 @@ __global__ __launch_bounds__(512,1) void dual_full(const T* x,F* y,F* yt,float* 
                 uint16_t w=uint16_t(buffer[packed_slot(b+j,i)]>>((i&1)*16));
                 v[j]=float(__builtin_bit_cast(T,w));
             }
-            quant_full(v,yt,c+i,r+b,m,st,r/128);
+            quant_full<TensorScale>(v,yt,c+i,r+b,m,st,r/128,scale);
         }
     }
     return;
 }
 
-// Optional deterministic tensor scale. A known scale bypasses this pass.
+// The bit pattern of a finite nonnegative peak is an ordered unsigned
+// integer. Keep it in the caller's scale slot until every CTA has retired.
+template<int=0> __global__ void clear_peak(float* s) {
+    *s=0;
+    return;
+}
 template<narrow T>
-__global__ __launch_bounds__(1024,1) void peak_scale(const T* x,size_t n,float limit,float* s) {
-    __shared__ float top[16];
+__global__ void peak_scale(const T* x,size_t n,float* s) {
+    __shared__ float top[4];
     float peak=0;
-    for (size_t i=threadIdx.x;i<n;i+=1024) {
+    size_t i=size_t(blockIdx.x)*256+threadIdx.x;
+    size_t stride=gridDim.x*256;
+    if (!(uintptr_t(x)&15)) {
+        for (size_t t=i;t<n/8;t+=stride) {
+            auto v=load<T,8>(x+t*8);
+#pragma unroll
+            for (int j=0;j<8;++j) {
+                float a=fabsf(float(v.v[j]));
+                if (__builtin_isfinite(a)) peak=fmaxf(peak,a);
+            }
+        }
+        i+=n/8*8;
+    }
+    for (;i<n;i+=stride) {
         float v=fabsf(float(x[i]));
         if (__builtin_isfinite(v)) peak=fmaxf(peak,v);
     }
     peak=reduce<true>(peak);
     if (!laneid()) top[threadIdx.x/64]=peak;
     __syncthreads();
-    if (threadIdx.x<16) {
-        peak=reduce<true,16>(top[threadIdx.x]);
-        if (!threadIdx.x) *s=peak>0 ? fmaxf(peak/limit,0x1p-126f) : 1.f;
+    if (threadIdx.x<4) {
+        peak=reduce<true,4>(top[threadIdx.x]);
+        if (!threadIdx.x) atomicMax(reinterpret_cast<unsigned*>(s),__float_as_uint(peak));
     }
+    return;
+}
+template<int=0> __global__ void finalize_peak(float* s,float limit) {
+    float peak=*s;
+    *s=peak>0 ? fmaxf(peak/limit,0x1p-126f) : 1.f;
     return;
 }
 
@@ -190,14 +223,27 @@ inline void quantize(view<T> input,view<F> y,view<F> yt,view<float> sy,view<floa
     const float* scale=s.as<float>();
     bool compute=mode==scaling::tensor && !scale;
     if (compute) {
-        peak_scale<<<1,1024,0,ctx.stream>>>(src,size_t(m)*n,std::is_same_v<F,bf8> ? 57344.f : 448.f,a.as<float>());
+        size_t count=size_t(m)*n;
+        int blocks=int(std::min<size_t>((count+2047)/2048,288));
+        auto p=a.as<float>();
+        clear_peak<><<<1,1,0,ctx.stream>>>(p);
         HK_CHECK(hipGetLastError());
-        scale=a.as<float>();
+        peak_scale<<<blocks,256,0,ctx.stream>>>(src,count,p);
+        HK_CHECK(hipGetLastError());
+        finalize_peak<><<<1,1,0,ctx.stream>>>(p,std::is_same_v<F,bf8> ? 57344.f : 448.f);
+        HK_CHECK(hipGetLastError());
+        scale=p;
     }
-    if (!scale && m%128==0 && n%128==0 && !(uintptr_t(src)&15) &&
+    if (m%128==0 && n%128==0 && !(uintptr_t(src)&15) &&
         !((uintptr_t(o.ptr)|uintptr_t(t.ptr))&7)) {
-        dual_full<<<grid(size_t(mg)*ng),512,0,ctx.stream>>>(src,o.template as<F>(),t.template as<F>(),
-            a.as<float>(),b.as<float>(),m,n);
+        auto full=[&]<bool TensorScale>() {
+            dual_full<T,F,TensorScale><<<grid(size_t(mg)*ng),512,0,ctx.stream>>>(
+                src,o.template as<F>(),t.template as<F>(),compute ? nullptr : a.as<float>(),
+                b.as<float>(),m,n,scale);
+            return;
+        };
+        if (scale) full.template operator()<true>();
+        else full.template operator()<false>();
         HK_CHECK(hipGetLastError());
         return;
     }
