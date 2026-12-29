@@ -111,10 +111,15 @@ template<class T> void shuffle() {
 
 // Prefix replay with both empty and nonempty experts. The two weight
 // scale grids deliberately disagree across a non-aligned gate boundary.
-template<class T,class D> void product(bool gate,int pad,int m,int n=131,bool tensor=false) {
-    const int k=pad ? 129 : 128,g=1+(n-1)/128,e=4,p=gate?2:1,kg=pad?2:1;
+template<class T,class D> void product(bool gate,int pad,int m,int n=131,bool tensor=false,int width=128) {
+    const int k=pad ? 129 : width,g=1+(n-1)/128,e=4,p=gate?2:1,kg=1+(k-1)/128;
     const int used=m-3;
-    buffer<T> a(vector<T>(m*k+pad,one<T>())),w(vector<T>(e*p*n*k+pad,one<T>()));
+    // Limit the half-precision fused product to 128 * 128 at width 1024.
+    T input=one<T>();
+    if constexpr (std::is_same_v<T,half>)
+        if (width==1024) input=std::bit_cast<half>(uint16_t(0x3000));
+    const float dot=width==1024 && std::is_same_v<T,half> ? k/8.f : float(k);
+    buffer<T> a(vector<T>(m*k+pad,input)),w(vector<T>(e*p*n*k+pad,one<T>()));
     buffer<D> y(vector<D>(m*n+2*pad,one<D>()));
     vector<float> coeff(e*p*g*kg,1.f);
     for (int i=0;i<e*p*g*kg;++i) coeff[i]=1+((i/kg)%4);
@@ -145,8 +150,8 @@ template<class T,class D> void product(bool gate,int pad,int m,int n=131,bool te
         if (i>=pad && i<pad+used*n) {
             int row=(i-pad)/n,block=(i-pad)%n/128;
             int base=((row ? 3 : 1)*p*g+block)*kg;
-            float q=sizeof(T)==2 ? float(k) : (k/128.f)*coeff[tensor ? 0 : base];
-            float u=sizeof(T)==2 ? float(k) : gate ? (k/128.f)*coeff[tensor ? 0 : base+g*kg] : 0.f;
+            float q=sizeof(T)==2 ? dot : (k/128.f)*coeff[tensor ? 0 : base];
+            float u=sizeof(T)==2 ? dot : gate ? (k/128.f)*coeff[tensor ? 0 : base+g*kg] : 0.f;
             ref=gate ? q/(1.f+std::exp(-q))*u : q;
         }
         float val=test::expand(out[i]);
@@ -166,6 +171,11 @@ template<class T,class D=T> void suite() {
         product<T,D>(gate,17,13);
         product<T,D>(gate,0,13);
         product<T,D>(gate,0,131);
+        for (int m:{13,64,65,192}) {
+            int n=m==64 ? 1536 : 136;
+            product<T,D>(gate,0,m,n,false,1024);
+            if constexpr (std::is_same_v<T,int8>) product<T,D>(gate,0,m,n,true,1024);
+        }
         for (int m:{133,2048}) {
             int n=m<256 ? 136 : 640;
             product<T,D>(gate,0,m,n);
