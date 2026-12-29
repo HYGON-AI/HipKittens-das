@@ -21,11 +21,17 @@ struct partials {
 
 inline partials buffers(storage out,storage lse,int h) {
     if (!out.rank && !lse.rank) return {};
-    int n=out.d[0];
-    require((out.matches({n,h,512}) || out.matches({n,1,h,512})) &&
-            (lse.matches({n,h}) || lse.matches({n,h,1}) || lse.matches({n,1,h,1})),
-            "expected partial output [S,H,512] and partial LSE [S,H]");
-    return {static_cast<float*>(out.ptr),static_cast<float*>(lse.ptr),n};
+    // The scheduler counts tokens, even when a slot packs several queries.
+    int n=out.d[0],width=out.d[1];
+    bool flat=out.rank==3 && out.d[2]==512 && width%h==0;
+    int m=flat ? width/h : width;
+    require((flat || out.matches({n,m,h,512})) && m>0 && n<=INT_MAX/m,
+            "expected partial output [S,M*H,512] or [S,M,H,512]");
+    int64_t heads=int64_t(m)*h;
+    bool folded=heads<=INT_MAX && (lse.matches({n,int(heads)}) || lse.matches({n,int(heads),1}));
+    require(folded || lse.matches({n,m,h}) || lse.matches({n,m,h,1}),
+            "expected partial LSE [S,M*H] or [S,M,H] with an optional trailing 1");
+    return {static_cast<float*>(out.ptr),static_cast<float*>(lse.ptr),n*m};
 }
 
 inline int records(storage s,int width) {
@@ -101,13 +107,14 @@ inline void execute_work(storage q,storage kv,storage out,int fq,int fk,int fo,
     int cu;
     args p=prepare(q,kv,out,fq,fk,fo,{topology::work_v32,{},{},pages,lens,0,-1},opt,sc,cu);
     auto ptr=indptr.get(),items=info.get(),v=split.get(),l=logs.get();
-    require(ptr.rank==1 && ptr.d[0]>=2 && p.pages<=INT_MAX/p.page,"invalid workers or cache extent");
+    require(ptr.rank==1 && ptr.d[0]>=1 && p.pages<=INT_MAX/p.page,"invalid workers or cache extent");
     int count=records(items,8);
     auto dst=buffers(v,l,p.h);
     int dev=device(opt);
     validate(dev,opt.trusted_device_pointers,{v,l},{ptr,items});
     validate(dev,true,{out,opt.lse.get()},{v,l,ptr,items});
     validate(dev,true,{v,l},{q,kv,pages.get(),lens.get(),sc.q.get(),sc.kv.get(),sc.v.get(),sc.out.get()});
+    if (ptr.d[0]==1) return;
     auto launch=[&]<class T,bool F=false>() {
         persistent<T,F><<<ptr.d[0]-1,256,0,opt.stream>>>(p,static_cast<int*>(ptr.ptr),
                                                       static_cast<int*>(items.ptr),count,dst);
@@ -142,7 +149,7 @@ static __global__ __launch_bounds__(512) void reduce_work(args p,partials src,co
             float z=src.logs[row];
             if (z==-INFINITY) continue;
             float m=fmaxf(top,z);
-            float a=exp2_fast((top-m)*1.4426950408889634f),w=exp2_fast((z-m)*1.4426950408889634f);
+            float a=weight(top,m),w=weight(z,m);
             sum=sum*a+src.values[row*512+d]*w;
             den=den*a+w;
             top=m;

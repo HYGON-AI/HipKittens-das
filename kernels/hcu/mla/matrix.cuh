@@ -239,7 +239,7 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
             for (int j=0;j<J;++j)
 #pragma unroll
                 for (int s=0;s<4;++s) {
-                    float a=exp2_fast((z[j][i][s]-safe)*1.4426950408889634f);
+                    float a=weight(z[j][i][s],safe);
                     sum+=a;
                     prob[j][i].slot(s)=base_types::convertor<T,float>::convert(a);
                 }

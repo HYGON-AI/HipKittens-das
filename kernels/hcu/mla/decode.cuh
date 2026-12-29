@@ -148,8 +148,8 @@ __device__ inline duplet probabilities(F4 v,unsigned mask,float scale,
     duplet pr;
 #pragma unroll
     for (int s=0;s<4;s+=2) {
-        float x=exp2_fast((v[s]-safe)*1.4426950408889634f);
-        float y=exp2_fast((v[s+1]-safe)*1.4426950408889634f);
+        float x=weight(v[s],safe);
+        float y=weight(v[s+1],safe);
         pr[s/2]=pack<T>(x,y);
         sum+=x+y;
     }

@@ -124,8 +124,9 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
             idx.ck=x.tensor<int>(get("kv_indptr",true),h.i32);
         }
         idx.table=x.tensor<int>(get(kw.contains("kv_indices") ? "kv_indices" : "kv_page_indices",true),h.i32);
-        if (!csr || i==args.size() || !PyLong_CheckExact(args[i].ptr())) {
-            obj tail=optional("kv_last_page_lens");
+        bool keyword=kw.contains("kv_last_page_lens");
+        if (keyword || !csr || i==args.size() || !PyLong_CheckExact(args[i].ptr())) {
+            obj tail=keyword ? get("kv_last_page_lens") : optional("kv_last_page_lens");
             if (!tail.is_none()) idx.length=x.tensor<int>(tail,h.i32);
         }
         if (work) {

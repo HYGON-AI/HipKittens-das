@@ -17,6 +17,12 @@ __device__ inline float exp2_fast(float x) {
     return x<-126.f ? __builtin_amdgcn_exp2f(x+64.f)*0x1p-64f : __builtin_amdgcn_exp2f(x);
 }
 
+// Equal positive infinities carry the same weight. Empty partials are
+// discarded by the caller before selecting the running maximum.
+__device__ inline float weight(float x,float peak) {
+    return x==peak ? 1.f : exp2_fast((x-peak)*1.4426950408889634f);
+}
+
 __device__ inline F4 unpack(unsigned word,int format) {
 #ifdef KITTENS_GFX938
     auto a=format==3 ? __builtin_amdgcn_cvt_pk_f32_bf8(word,false)
@@ -102,8 +108,8 @@ template<int V> __global__ __launch_bounds__(512/V) void join_single(args p) {
         float z=p.part[entry];
         if (z==-INFINITY) continue;
         float m=__builtin_fmaxf(z,top);
-        float a=exp2_fast((top-m)*1.4426950408889634f);
-        float w=exp2_fast((z-m)*1.4426950408889634f);
+        float a=weight(top,m);
+        float w=weight(z,m);
         pack v;
         __builtin_memcpy(&v,p.part+n*p.splits+entry*512+d,sizeof(v));
 #pragma unroll
@@ -151,8 +157,8 @@ __global__ __launch_bounds__(D) void join_parts(args p) {
         float z=p.part[entry];
         if (z==-INFINITY) continue;
         float m=__builtin_fmaxf(z,top);
-        float a=exp2_fast((top-m)*1.4426950408889634f);
-        float w=exp2_fast((z-m)*1.4426950408889634f);
+        float a=weight(top,m);
+        float w=weight(z,m);
         sum=sum*a+w*p.part[n*p.splits+entry*D+d];
         den=den*a+w;
         top=m;
@@ -214,8 +220,8 @@ __global__ __launch_bounds__(64) void stream_forward(args p) {
             z=dot_sum(z)*scale[j];
             if (t>=low[j] && t<high[j] && z!=-INFINITY) {
                 float m=__builtin_fmaxf(top[j],z);
-                float u=exp2_fast((top[j]-m)*1.4426950408889634f);
-                float w=exp2_fast((z-m)*1.4426950408889634f);
+                float u=weight(top[j],m);
+                float w=weight(z,m);
                 den[j]=den[j]*u+w;
                 top[j]=m;
                 acc[j][0]=acc[j][0]*u+a*w;
