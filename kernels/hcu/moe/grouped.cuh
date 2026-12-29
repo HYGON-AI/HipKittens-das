@@ -244,8 +244,8 @@ struct block {
     using stage=st<T,64,BK>;
     static constexpr int waves=M/WM*(N/WN),threads=waves*64;
     static constexpr int rows=M+N*P,packets=(rows*4+threads-1)/threads;
-    static_assert(rows*16>=waves*WN*8 && rows<=threads);
-    static_assert(N%WN==0 && M%WM==0 && (WN==32 || WN==64));
+    static_assert(rows*16>=waves*WN*8);
+    static_assert(N%WN==0 && M%WM==0 && (WN==16 || WN==32 || WN==64));
     static_assert(!Grouped || 128%N==0);
     struct alignas(16) shared {
         unsigned sm[rows*16];
@@ -258,6 +258,12 @@ struct block {
     // Precompute each row pointer outside the pipeline. Padding reuses the
     // last live row, and no invalid row contributes to the masked epilogue.
     struct loader {
+        // Small tiles schedule complete weight panels before the short A
+        // panel. Rotate back to A, gate, up order when committing to LDS.
+        __device__ static int panel_row(int r) {
+            if constexpr (M<=32) return r>=P*N ? r-P*N : r+M;
+            else return r;
+        }
         const unsigned char* src[packets];
         vector16 data[packets];
         __device__ void init(problem p,segment s,int col) {
@@ -265,7 +271,7 @@ struct block {
             for (int i=0;i<packets;++i) {
                 int id=threadIdx.x+i*threads;
                 if (id>=rows*4) continue;
-                int r=id/4;
+                int r=panel_row(id/4);
                 bool a=r<M;
                 auto base=static_cast<const unsigned char*>(a ? p.a : p.w);
                 int c=max(0,r-M);
@@ -286,6 +292,7 @@ struct block {
             for (int i=0;i<packets;++i) {
                 int t=threadIdx.x+i*threads;
                 if (t>=rows*4) continue;
+                t=panel_row(t/4)*4+t%4;
                 int pos=stage::index(t*(16/sizeof(T)))*sizeof(T)/4;
                 vector16 v=(pos&2) ? data[i].zwxy : data[i];
                 __builtin_memcpy(__builtin_assume_aligned(mem.sm+(pos&~3),16),&v,16);
@@ -324,26 +331,30 @@ struct block {
     }
 
     __device__ static void scales_in(shared& mem,problem p,segment s,int col,int g) {
-        int id=threadIdx.x;
-        if (id<M) {
-            unsigned r=min(unsigned(s.first)+id,unsigned(s.limit-1));
-            size_t ai=p.column ? size_t(g)*p.m+r : size_t(r)*p.kg+g;
-            if constexpr (!Grouped) ai=p.mode==scaling::row ? r : 0;
-            mem.cache[id]=p.sa[ai];
-        }
-        if (id>=M && id<rows) {
-            int u=id-M,t=u/N;
-            size_t side=size_t(s.expert)*P+t;
-            unsigned c=min(unsigned(col)+u%N,unsigned(p.n-1));
-            if constexpr (Grouped) {
-                // One broadcast per weight block. Vector scales vary by column.
-                if (p.mode==scaling::group128 || u%N==0) {
-                    size_t v=p.mode==scaling::group128 ? c : c/128;
-                    mem.cache[id]=p.sw[(side*p.groups+v)*p.kg+g];
+        // A fused tile can have more scale rows than threads.
+#pragma unroll
+        for (int base=0;base<rows;base+=threads) {
+            int id=base+threadIdx.x;
+            if (id<M) {
+                unsigned r=min(unsigned(s.first)+id,unsigned(s.limit-1));
+                size_t ai=p.column ? size_t(g)*p.m+r : size_t(r)*p.kg+g;
+                if constexpr (!Grouped) ai=p.mode==scaling::row ? r : 0;
+                mem.cache[id]=p.sa[ai];
+            }
+            if (id>=M && id<rows) {
+                int u=id-M,t=u/N;
+                size_t side=size_t(s.expert)*P+t;
+                unsigned c=min(unsigned(col)+u%N,unsigned(p.n-1));
+                if constexpr (Grouped) {
+                    // One broadcast per weight block. Vector scales vary by column.
+                    if (p.mode==scaling::group128 || u%N==0) {
+                        size_t v=p.mode==scaling::group128 ? c : c/128;
+                        mem.cache[id]=p.sw[(side*p.groups+v)*p.kg+g];
+                    }
+                } else {
+                    size_t wi=p.mode==scaling::row ? side*p.n+c : (p.shared_scale ? 0 : s.expert);
+                    mem.cache[id]=p.sw[wi];
                 }
-            } else {
-                size_t wi=p.mode==scaling::row ? side*p.n+c : (p.shared_scale ? 0 : s.expert);
-                mem.cache[id]=p.sw[wi];
             }
         }
         return;
@@ -384,6 +395,7 @@ struct block {
     // Recycle the operand panels as disjoint wave-local 16-row bands.
     // The two accumulator layouts need different row and word permutations.
     __device__ static int word(int r,int c) {
+        if constexpr (WN==16) return (r*8+c)^(((r>>2)&1)*16);
         int x=c^(((r>>2)&1)*8);
         return WN==32 ? 16*r+x : 32*r+(x^((r&1)*16));
     }
@@ -413,7 +425,8 @@ struct block {
             }
             arch::wait_lds();
 #pragma unroll
-            for (int h=0;h<WN/32;++h) {
+            for (int h=0;h<(WN+31)/32;++h) {
+                if constexpr (WN==16) if (id>=32) continue;
                 unsigned a,b,words[4];
                 if constexpr (native) {
                     int j=2*h+q/2,l=q%2;
@@ -459,39 +472,42 @@ void cooperative(problem p,int columns,int64_t tasks) {
         segment s{__builtin_amdgcn_readfirstlane(mem.owner.expert),
                   __builtin_amdgcn_readfirstlane(mem.owner.first),
                   __builtin_amdgcn_readfirstlane(mem.owner.limit)};
-        if (s.expert>=0) {
-            int col=int(task%columns)*N;
-            typename B::loader next;
-            next.init(p,s,col);
-            if constexpr (Pipeline) next.fetch(0);
-            typename B::dot_type dot{};
-            typename B::sum_type sums{};
+        // The compact row ordinal grows monotonically across grid strides.
+        if (s.expert<0) break;
+        int col=int(task%columns)*N;
+        // Keep small-tile address arithmetic out of the scalar register file.
+        if constexpr (M<=32)
+            asm volatile("" : "+v"(col), "+v"(s.expert), "+v"(s.first), "+v"(s.limit));
+        typename B::loader next;
+        next.init(p,s,col);
+        if constexpr (Pipeline) next.fetch(0);
+        typename B::dot_type dot{};
+        typename B::sum_type sums{};
 #pragma unroll 1
-            for (int step=0;step<steps;++step) {
-                if constexpr (!Pipeline) next.fetch(step);
-                if constexpr (sizeof(T)==1) {
-                    if (Grouped ? !(step&1) : step==0)
-                        B::scales_in(mem,p,s,col,step/2);
-                }
-                next.commit(mem);
-                __syncthreads();
-                if constexpr (Pipeline) {
-                    if (step+1<steps) next.fetch(step+1);
-                }
-                arch::schedule_boundary();
-                B::multiply(mem,mi,ni,dot,Grouped && !(step&1));
-                if constexpr (Grouped) {
-                    if ((step&1) || step+1==steps)
-                        B::apply(mem,mi,ni,p.mode==scaling::block128,dot,sums);
-                }
-                arch::schedule_boundary();
-                __syncthreads();
+        for (int step=0;step<steps;++step) {
+            if constexpr (!Pipeline) next.fetch(step);
+            if constexpr (sizeof(T)==1) {
+                if (Grouped ? !(step&1) : step==0)
+                    B::scales_in(mem,p,s,col,step/2);
             }
-            if constexpr (sizeof(T)==1 && !Grouped) B::apply(mem,mi,ni,false,dot,sums);
-            if constexpr (sizeof(T)==1)
-                B::write(mem,p,unsigned(s.first)+mi,unsigned(col)+ni,s.limit,sums);
-            else B::write(mem,p,unsigned(s.first)+mi,unsigned(col)+ni,s.limit,dot);
+            next.commit(mem);
+            __syncthreads();
+            if constexpr (Pipeline) {
+                if (step+1<steps) next.fetch(step+1);
+            }
+            arch::schedule_boundary();
+            B::multiply(mem,mi,ni,dot,Grouped && !(step&1));
+            if constexpr (Grouped) {
+                if ((step&1) || step+1==steps)
+                    B::apply(mem,mi,ni,p.mode==scaling::block128,dot,sums);
+            }
+            arch::schedule_boundary();
+            __syncthreads();
         }
+        if constexpr (sizeof(T)==1 && !Grouped) B::apply(mem,mi,ni,false,dot,sums);
+        if constexpr (sizeof(T)==1)
+            B::write(mem,p,unsigned(s.first)+mi,unsigned(col)+ni,s.limit,sums);
+        else B::write(mem,p,unsigned(s.first)+mi,unsigned(col)+ni,s.limit,dot);
         // A second grid-stride iteration must not race the ownership broadcast.
         if (task+gridDim.x<tasks) __syncthreads();
     }
@@ -516,7 +532,19 @@ inline void choose_block(problem p,launch_context ctx) {
     int64_t tiles=int64_t(tile_bound(p.m,p.e,M))*((p.n-1)/N+1);
     int device=ctx.managed_device;
     if (device<0) HK_CHECK(hipGetDevice(&device));
-    if constexpr (M==64) {
+    if (p.k>512/int(sizeof(T)) && p.m<=int64_t(p.e)*48) {
+        if (p.m<=int64_t(p.e)*16) {
+            // Split narrow half grids across more CTAs. For byte inputs
+            // two scaled accumulators share one wave's register budget.
+            if constexpr (sizeof(T)==2) {
+                if (int64_t(tile_bound(p.m,p.e,16))*((p.n-1)/128+1)<units(device))
+                    collaborate<T,P,16,32,16,16,Grouped>(p,ctx.stream);
+                else collaborate<T,P,16,128,16,32,Grouped>(p,ctx.stream);
+            } else collaborate<T,P,16,128,16,P==2 ? 16 : 32,Grouped>(p,ctx.stream);
+        } else if constexpr (sizeof(T)==1 && P==2)
+            collaborate<T,P,32,64,16,16,Grouped>(p,ctx.stream);
+        else collaborate<T,P,32,128,16,32,Grouped>(p,ctx.stream);
+    } else if constexpr (M==64) {
         // The two byte products already use 16x32 per wave. Taking the
         // full eight waves keeps the loader and scale-address state small.
         collaborate<T,P,M,N,M/4,N/2,Grouped>(p,ctx.stream);
@@ -529,12 +557,14 @@ inline void choose_block(problem p,launch_context ctx) {
 template<class T,bool Fused>
 inline void dispatch(const problem& p,launch_context ctx) {
     auto st=ctx.stream;
+    bool shared=p.k%(64/sizeof(T))==0 && p.n%8==0 &&
+                !((uintptr_t(p.a)|uintptr_t(p.w)|uintptr_t(p.out))&15);
     if (p.k%(32/sizeof(T)) || ((uintptr_t(p.a)|uintptr_t(p.w))&7))
         submit<T,Fused,16,32,16,16,false>(p,st);
-    else if (int64_t(p.m)<=int64_t(p.e)*16) {
+    else if (p.m<=int64_t(p.e)*16 && (!shared || p.k<=512/int(sizeof(T)))) {
         if constexpr (sizeof(T)==2) submit<T,Fused,16,32,16,32>(p,st);
         else submit<T,Fused,16,16,16,16>(p,st);
-    } else if (p.k%(64/sizeof(T)) || p.n%8 || ((uintptr_t(p.a)|uintptr_t(p.w)|uintptr_t(p.out))&15)) {
+    } else if (!shared) {
         submit<T,Fused,16,32,16,32>(p,st);
     } else {
         constexpr int P=Fused ? 2 : 1;
