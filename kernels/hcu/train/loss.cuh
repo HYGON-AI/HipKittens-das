@@ -39,53 +39,79 @@ __device__ inline float shift(float m,float top) {
     return m==top ? 1.f : exp_negative(m-top);
 }
 
-template<real T,int V>
-__global__ void online(const T* x,size_t pitch,labels ids,float* loss,float* lse,
-                       size_t rows,float eps,float z) {
-    __shared__ float sm[4][4];
+// Retire several contiguous packets per rescale. Only a partial with a
+// finite maximum contributes to the denominator. Subnormal terms in that
+// partial cannot change its FP32 sum (at least one term is exactly one).
+template<real T,int V,bool Smooth,int Threads,int U>
+__global__ __launch_bounds__(Threads) void online(const T* x,size_t pitch,labels ids,
+                    float* loss,float* lse,size_t rows,float eps,float z) {
+    constexpr int Waves=Threads/64;
+    __shared__ float sm[3][Waves];
     int wave=threadIdx.x/64,lane=laneid();
+    unsigned n=ids.vocab;
     for (size_t r=blockIdx.x;r<rows;r+=gridDim.x) {
         int target=ids(r);
-        float top=-INFINITY,d=0,sum=0,truth=0;
-        for (size_t c=threadIdx.x*V;c<unsigned(ids.vocab);c+=256*V) {
-            auto v=load<T,V>(x+r*pitch+c);
+        const auto row=x+r*pitch;
+        float top=-INFINITY,d=0,sum=0;
+        for (unsigned c=threadIdx.x*V;c<n;c+=Threads*V*U) {
+            vec<T,V> buf[U];
+#pragma unroll
+            for (int i=0;i<U;++i) {
+                unsigned j=c+Threads*V*i;
+                if (j<n) buf[i]=load<T,V>(row+j);
+                else {
+#pragma unroll
+                    for (int k=0;k<V;++k) buf[i].v[k]=T(-INFINITY);
+                }
+            }
             float t=top;
 #pragma unroll
-            for (int j=0;j<V;++j) {
-                float a=float(v.v[j]);
-                t=fmaxf(t,a);
-                if (eps!=0) sum+=a;
-                if (c+j==unsigned(target)) truth=a;
+            for (int i=0;i<U;++i) {
+                float part=0;
+#pragma unroll
+                for (int j=0;j<V;++j) {
+                    float a=float(buf[i].v[j]);
+                    t=fmaxf(t,a);
+                    if constexpr (Smooth) part+=a;
+                }
+                if constexpr (Smooth) if (c+Threads*V*i<n) sum+=part;
             }
+            float safe=t==-INFINITY ? 0.f : t;
             d*=shift(top,t);
 #pragma unroll
-            for (int j=0;j<V;++j) d+=shift(float(v.v[j]),t);
+            for (int i=0;i<U;++i) {
+                float part=0;
+#pragma unroll
+                for (int j=0;j<V;++j)
+                    part+=__builtin_amdgcn_exp2f((float(buf[i].v[j])-safe)*1.4426950408889634f);
+                d+=part;
+            }
             top=t;
         }
         float m=reduce<true>(top);
         d=reduce(d*shift(top,m));
-        sum=reduce(sum);
-        truth=reduce(truth);
+        if constexpr (Smooth) sum=reduce(sum);
         __syncthreads();
         if (!lane) {
             sm[0][wave]=m;
             sm[1][wave]=d;
-            sm[2][wave]=sum;
-            sm[3][wave]=truth;
+            if constexpr (Smooth) sm[2][wave]=sum;
         }
         __syncthreads();
-        if (threadIdx.x<4) {
-            float u=sm[0][lane],a=reduce<true,4>(u);
-            float norm=logf(reduce<false,4>(sm[1][lane]*shift(u,a)));
-            float g=reduce<false,4>(sm[3][lane]);
-            float avg=reduce<false,4>(sm[2][lane])/ids.vocab;
-            float l=a+norm;
+        if (threadIdx.x<Waves) {
+            float u=sm[0][lane],a=reduce<true,Waves>(u);
+            float den=reduce<false,Waves>(sm[1][lane]*shift(u,a));
+            float avg=0;
+            if constexpr (Smooth) avg=reduce<false,Waves>(sm[2][lane])/float(n);
             if (!lane) {
+                float norm=a==-INFINITY ? 0.f : logf(den);
+                float l=a+norm;
                 lse[r]=l;
+                float g=target<0 ? 0.f : float(row[target]);
                 float base=INFINITY;
                 if (a!=-INFINITY && g!=-INFINITY) {
                     base=(a-g)+norm;
-                    if (eps!=0) base+=eps*(g-avg);
+                    if constexpr (Smooth) base+=eps*(g-avg);
                     if (z!=0) base+=z*l*l;
                 }
                 loss[r]=target<0 ? 0.f : base;
@@ -95,22 +121,34 @@ __global__ void online(const T* x,size_t pitch,labels ids,float* loss,float* lse
     return;
 }
 
-template<real T,int V>
+template<real T,int V,int U>
 __global__ void derivative(const T* x,size_t pitch,labels ids,const float* grad,const float* lse,
-                           T* dx,size_t dy,size_t tasks,unsigned tiles,float eps,float z) {
-    for (size_t t=blockIdx.x;t<tasks;t+=gridDim.x) {
-        size_t r=t/tiles,c=(t%tiles*256+threadIdx.x)*V;
-        if (c>=unsigned(ids.vocab)) continue;
+                           T* dx,size_t dy,size_t rows,float eps,float z) {
+    for (size_t r=blockIdx.y;r<rows;r+=gridDim.y) {
         int target=ids(r);
-        auto v=load<T,V>(x+r*pitch+c);
         float l=lse[r],g=grad[r],factor=z==0 || l==-INFINITY ? 1.f : 1.f+2.f*z*l;
+        for (size_t b=size_t(blockIdx.x)*256*V*U+threadIdx.x*V;b<unsigned(ids.vocab);
+             b+=size_t(gridDim.x)*256*V*U) {
+            vec<T,V> buf[U];
 #pragma unroll
-        for (int j=0;j<V;++j) {
-            float prob=l==-INFINITY ? 0.f : exp_negative(float(v.v[j])-l);
-            float y=factor*prob-eps/ids.vocab-(unsigned(target)==c+j ? 1.f-eps : 0.f);
-            v.v[j]=cast<T>(target<0 ? 0.f : g*y);
+            for (int i=0;i<U;++i) {
+                size_t c=b+i*256*V;
+                if (c<unsigned(ids.vocab)) buf[i]=load<T,V>(x+r*pitch+c);
+            }
+#pragma unroll
+            for (int i=0;i<U;++i) {
+                size_t c=b+i*256*V;
+                if (c>=unsigned(ids.vocab)) continue;
+                auto v=buf[i];
+#pragma unroll
+                for (int j=0;j<V;++j) {
+                    float prob=l==-INFINITY ? 0.f : exp_negative(float(v.v[j])-l);
+                    float y=factor*prob-eps/ids.vocab-(unsigned(target)==c+j ? 1.f-eps : 0.f);
+                    v.v[j]=cast<T>(target<0 ? 0.f : g*y);
+                }
+                store(dx+r*dy+c,v);
+            }
         }
-        store(dx+r*dy+c,v);
     }
     return;
 }
@@ -136,12 +174,21 @@ inline void loss_op(view<T> x,view<I> ids,view<float> w,view<float> lse,view<T> 
     labels index{b.ptr,sizeof(I)==8,n,opt.ignore_index};
     auto launch=[&]<int V>() {
         if (backward) {
-            unsigned tiles=(n-1)/(256*V)+1;
-            derivative<T,V><<<grid(size_t(m)*tiles),256,0,ctx.stream>>>(
+            constexpr int U=4;
+            dim3 dims(grid((n-1)/(256*V*U)+1),grid(m));
+            derivative<T,V,U><<<dims,256,0,ctx.stream>>>(
                 a.template as<T>(),a.stride,index,l.as<float>(),s.as<float>(),y.template as<T>(),
-                y.stride,size_t(m)*tiles,tiles,opt.smoothing,opt.z_loss);
-        } else online<T,V><<<grid(m),256,0,ctx.stream>>>(
-            a.template as<T>(),a.stride,index,l.as<float>(),s.as<float>(),m,opt.smoothing,opt.z_loss);
+                y.stride,m,opt.smoothing,opt.z_loss);
+        } else {
+            auto run=[&]<bool Smooth,int Threads,int U>() {
+                online<T,V,Smooth,Threads,U><<<grid(m),Threads,0,ctx.stream>>>(
+                    a.template as<T>(),a.stride,index,l.as<float>(),s.as<float>(),m,opt.smoothing,opt.z_loss);
+                return;
+            };
+            if (opt.smoothing!=0) run.template operator()<true,512,4>();
+            else if (n>=16384) run.template operator()<false,512,4>();
+            else run.template operator()<false,256,1>();
+        }
         HK_CHECK(hipGetLastError());
         return;
     };
