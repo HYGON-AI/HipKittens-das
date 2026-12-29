@@ -29,7 +29,7 @@ using pair=arch::byte_pair;
 
 // Each lane reads one continuous 16-byte packet, including in the two
 // weight-gradient panels. Exchange one row/column bit per butterfly step.
-// Four independent K strips share a wave, with lane bit 0:1 selecting a strip.
+// For outer K, a wave reads 64 columns from 8 or 16 adjacent rows.
 template<int V,int Bit=1>
 __device__ inline packet exchange(packet p,int r) {
     using unit=std::conditional_t<V==8,uint16_t,uint8_t>;
@@ -44,8 +44,8 @@ __device__ inline packet exchange(packet p,int r) {
         s[j]=hi ? v[i] : v[i+Bit];
     }
     auto z=__builtin_bit_cast(pair,s);
-    z[0]=__shfl_xor(z[0],4*Bit,64);
-    z[1]=__shfl_xor(z[1],4*Bit,64);
+    z[0]=__shfl_xor(z[0],(64/V)*Bit,64);
+    z[1]=__shfl_xor(z[1],(64/V)*Bit,64);
     s=__builtin_bit_cast(part,z);
 #pragma unroll
     for (int j=0;j<V/2;++j) {
@@ -61,15 +61,22 @@ __device__ inline packet exchange(packet p,int r) {
 template<class T> struct strip {
     static constexpr int V=16/sizeof(T),BK=4*V;
     using stage=st<T,64,BK>;
+    // Scatter the high row bits over the eight 16-byte bank groups.
+    // The mapping is a permutation within each MMAC row fragment.
+    __device__ static int map_row(int r) {
+        if constexpr (V==8) return r ^ ((r>>4)&1) ^ ((r>>3)&4);
+        else return r ^ ((r>>2)&12);
+    }
     const T* base;
     size_t x,y,rows,cols;
     bool outer;
     __device__ void init(const T* ptr,size_t start,int dim,int k,bool trans) {
-        int r=threadIdx.x/4,u=threadIdx.x%4;
+        int id=threadIdx.x;
+        int r=id/4,u=id%4;
         base=ptr;
         outer=trans;
-        x=trans ? u*V+r%V : start+r;
-        y=trans ? start+r/V*V : u*V;
+        x=trans ? (id%256)/(64/V) : start+r;
+        y=trans ? start+id/256*64+id%(64/V)*V : u*V;
         rows=trans ? k : dim;
         cols=trans ? dim : k;
         return;
@@ -94,14 +101,21 @@ template<class T> struct strip {
         return v;
     }
     __device__ void commit(unsigned* sm,packet v) const {
-        if (outer) v=exchange<V>(v,threadIdx.x/4);
-        int pos=stage::index(threadIdx.x*V)*sizeof(T)/4;
+        int id=threadIdx.x;
+        int r=id/4,u=id%4;
+        if (outer) {
+            int i=(id%64)/(64/V);
+            v=exchange<V>(v,i);
+            r=id/256*64+id%(64/V)*V+i;
+            u=id/64%4;
+        }
+        int pos=stage::index((map_row(r)*4+u)*V)*sizeof(T)/4;
         if (pos&2) v=v.zwxy;
         __builtin_memcpy(__builtin_assume_aligned(sm+(pos&~3),16),&v,16);
         return;
     }
     __device__ static pair get(unsigned* sm,int r,int k) {
-        int j=(r+laneid()%16)*BK+k*(BK/2)+(laneid()/16)*(BK/8);
+        int j=map_row(r+laneid()%16)*BK+k*(BK/2)+(laneid()/16)*(BK/8);
         pair v;
         __builtin_memcpy(&v,__builtin_assume_aligned(sm+stage::index(j)*sizeof(T)/4,8),8);
         return v;
