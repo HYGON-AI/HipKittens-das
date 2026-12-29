@@ -11,7 +11,7 @@ namespace hk_moe {
 template<kittens::fp8_value T,detail::narrow D>
 inline void grouped_gemm_fp8(view<T> a,view<T> w,view<int> offsets,view<D> out,
                              scales sc,bool swiglu=false,hipStream_t st=nullptr) {
-    detail::launch_product(a,w,offsets,out,sc,swiglu,st);
+    detail::launch_product(a,w,offsets,out,sc,swiglu,{st});
     return;
 }
 } // namespace hk_moe
