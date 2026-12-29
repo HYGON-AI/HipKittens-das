@@ -446,7 +446,7 @@ loss = tr.cross_entropy(logits, labels, "mean", -100, 0.1, 0.0001)
 loss.backward()
 ```
 
-`Linear`、`BMM`、`SwiGLU`、`GeGLU`、`CrossEntropyLoss`、`FP8Linear` 为一阶 `torch.autograd.Function`。小写函数对应各自的 `apply`，按位置传参。反向接收连续梯度或单标量广播。Linear 可传一维偏置。BMM 支持单批次广播。参见组合 RMSNorm、RoPE、因果 GQA 和残差的 [Decoder](kernels/hcu/train/decoder.py) 及 [FP64 梯度对照与算子拦截测试](kernels/hcu/train/test.py)。
+`Linear`、`BMM`、`SwiGLU`、`GeGLU`、`CrossEntropyLoss`、`FP8Linear` 为一阶 `torch.autograd.Function`。小写函数对应各自的 `apply`，按位置传参。反向接收连续梯度或单标量广播。Linear 可传一维偏置。BMM 支持单批次广播。参见组合 RMSNorm、RoPE、因果 GQA 和残差的 [Decoder](kernels/hcu/train/decoder.py) 及 [FP64 梯度对照与算子拦截测试](kernels/hcu/train/test.py)。半精度 `decoder` 将损失之前的计算封装为一个一阶自动微分节点，梯度合并顺序固定。`composed_decoder` 保留逐算子组合接口，测试逐位核对两种实现的输出及全部梯度。
 
 ### 预分配接口
 
@@ -454,13 +454,13 @@ loss.backward()
 
 - `tk_train.gemm(a,b,out,mode="NT")` 与 `bmm` 支持二维和三维。模式的两个字母分别指定左右物理矩阵的变换，N 保持，T 转置。变换后为 `[M,K] @ [K,N]`。三维批次内连续，批次步长至少为单矩阵长度，输入可为零步长广播。BF16 或 FP16 同型输入，FP32 累加，输出同型或 FP32。小网格深 K 按固定顺序归并分片，图捕获或无空槽时使用单核。分片与单核因求和顺序可有舍入差异。每卡最多四个 16 MiB 懒初始化槽位。
 - `glu(gate,up,out,act)`、`glu_backward(grad,gate,up,dg,du,act)` 支持 BF16 和 FP16。传 `up=None` 时沿末维对半拆分，梯度写入打包的 dg，传 `du=None`。act 取 `silu`、精确 GeGLU 的 `none` 或近似 GeGLU 的 `tanh`。
-- `cross_entropy(logits,targets,loss,lse,ignore_index=-100,label_smoothing=0.,z_loss=0.)` 和 `cross_entropy_backward(grad_loss,logits,targets,lse,dlogits,...)`。BF16、FP16 或 FP32 的 `[Rows,V]` 允许行间隙。标签为 INT32 或 INT64，其余行向量为 FP32。平滑系数在 [0,1) 内，非负 z_loss 乘自然对数 LSE 的平方。越界与忽略标签的损失、梯度均为零。高层支持 none、sum、mean，均值只计有效行，全忽略时返回零。低层可在反向将同一张量同时传给 dlogits 和 logits，要求起址、行距、形状和类型一致。该调用覆盖原值。
+- `cross_entropy(logits,targets,loss,lse,ignore_index=-100,label_smoothing=0.,z_loss=0.)` 和 `cross_entropy_backward(grad_loss,logits,targets,lse,dlogits,...)`。BF16、FP16 或 FP32 的 `[Rows,V]` 允许行间隙。标签为 INT32 或 INT64，其余行向量为 FP32。平滑系数在 [0,1) 内，非负 z_loss 乘自然对数 LSE 的平方。越界与忽略标签的损失、梯度均为零。允许用负无穷屏蔽词表列。有效目标被屏蔽，或平滑系数为正且存在被屏蔽列时，损失为正无穷。全屏蔽行的 LSE 为负无穷，反向将概率与 z_loss 的贡献设为零，保留有效标签的负目标分布。高层支持 none、sum、mean，均值只计有效行，全忽略时返回零。低层可在反向将同一张量同时传给 dlogits 和 logits，要求起址、行距、形状和类型一致。该调用覆盖原值。
 
 ### gfx938 OCP FP8 训练
 
 [FP8 入口](kernels/hcu/train/fp8.cuh) 支持 E4M3FN 和 E5M2，拒绝 FNUZ。比例为 FP32 反量化乘数。`gemm_fp8(a,b,out,scale_a,scale_b,mode="NT",group="T")` 和 `bmm_fp8` 接受四种编码配对，输出 BF16、FP16 或 FP32。T 用两个 [1]，R 用 [M] 和 [N]。B128 每 128 个 K 元素独立缩放，设 G 为 K 向上除以 128，比例为 [M,G] 和 [ceil(N/128),G]，右侧也支持 [N,G]。R 和 B128 的比例可独立前置批次维。
 
-`quantize_transpose_fp8(x,y,yt,scale,scale_t,group="B128",known_scale=None)` 读取 BF16 或 FP16 的 [M,N]，写出 [M,N] 与 [N,M]。B128 在每个方向沿末维独立计算每行每 128 个元素的比例，含尾组。T 可传已知正有限 [1]，否则先做一次确定性最大值归约。比例为有限值绝对最大值除以 448 或 57344，下限为 FP32 最小正规数，零组取 1。无穷值饱和，NaN 不参与峰值统计。`fp8_linear(x,w,"T")` 前向使用 E4，反向梯度使用 E5，执行 NT、NN、TN。选择 B128 时反向使用独立转置比例与转置视图，按 NT 执行两次乘法。
+`quantize_transpose_fp8(x,y,yt,scale,scale_t,group="B128",known_scale=None)` 读取 BF16 或 FP16 的 [M,N]，写出 [M,N] 与 [N,M]。B128 在每个方向沿末维独立计算每行每 128 个元素的比例，含尾组。T 可传已知正有限 [1]，否则在调用方的比例槽内清零、并行归约非负峰值并转换比例，再生成双视图。自动 T 捕获四个核节点，已知 T 和 B128 各捕获一个。比例为有限值绝对最大值除以 448 或 57344，下限为 FP32 最小正规数，零组取 1。无穷值饱和，NaN 不参与峰值统计。`fp8_linear(x,w,"T")` 前向使用 E4，反向梯度使用 E5，执行 NT、NN、TN。选择 B128 时反向使用独立转置比例与转置视图，按 NT 执行两次乘法。
 
 ## 上游来源
 本项目选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens.git) 的接口和算子示例，遵循 [MIT 许可证](LICENSE)。

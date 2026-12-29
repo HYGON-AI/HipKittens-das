@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 import tk_train as C
 import training as train
-from decoder import decoder
+from decoder import composed_decoder, decoder
 
 bf, hf = torch.bfloat16, torch.float16
 e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
@@ -22,8 +22,7 @@ def relative(actual, expected):
 
 
 class Audit(TorchDispatchMode):
-    allowed = {"empty", "empty_like", "view", "detach", "alias", "as_strided", "unsqueeze",
-               "expand", "_unsafe_view", "reshape"}
+    allowed = {"empty", "view", "detach"}
 
     def __init__(self):
         super().__init__()
@@ -84,6 +83,9 @@ def closure(dtype, act, fp8=False):
         expected = reference(ref, [x.double() for x in tables], ids, act)
     gold = torch.autograd.grad(expected, ref)
     scale = torch.ones((), device=device)
+    if not fp8:
+        modular = composed_decoder(params, tables, ids, act)
+        baseline = torch.autograd.grad(modular, params, scale)
     seen = Audit()
     losses = []
     for step in range(4):
@@ -92,6 +94,10 @@ def closure(dtype, act, fp8=False):
             grads = torch.autograd.grad(value, params, scale)
         losses.append(value.item())
         if not step:
+            if not fp8:
+                for actual, prior in zip((value, *grads), (modular, *baseline)):
+                    assert torch.equal(actual.detach().reshape(-1).view(torch.uint8),
+                                       prior.detach().reshape(-1).view(torch.uint8))
             errors = [relative(x, g) for x, g in zip(grads, gold)]
             print("decoder", dtype, act, fp8, "reference", expected.item(), "grad L2", errors, flush=True)
             assert abs(losses[0] - expected.item()) < (.15 if fp8 else .03)

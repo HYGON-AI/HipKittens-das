@@ -56,21 +56,19 @@ void matrices(int m,int n,int k,int pad) {
 #endif
         auto out=result.read();
         expect(out.back()==-12345 && (!pad || out[pad-1]==-12345));
+        // The input sequences repeat every seven rows and five columns.
+        int ref[7][5]{};
+        for (int i=0;i<7;++i)
+            for (int j=0;j<5;++j)
+                for (int h=0;h<k;++h) ref[i][j]+=f(i,h)*g(h,j);
         for (int i=0;i<m;++i)
-            for (int j=0;j<n;++j) {
-                int ref=0;
-                for (int h=0;h<k;++h) ref+=f(i,h)*g(h,j);
-                expect(out[pad+i*n+j]==float(ref));
-            }
+            for (int j=0;j<n;++j) expect(out[pad+i*n+j]==float(ref[i%7][j%5]));
     }
     return;
 }
 
-template<class T> void masked(int n,options opt);
-
 template<class T>
 void loss_case(int n) {
-    for (float eps:{0.f,.125f}) masked<T>(n,{-100,eps,.25f});
     buffer<T> x(vector<T>(2*n,number<T>(0)));
     buffer<float> l(2),s(2),w(vector<float>{1,1}),value(1),div(1);
     buffer<int64_t> t(vector<int64_t>{n-1,-100});
@@ -114,12 +112,23 @@ void masked(int n,options opt) {
 }
 
 template<class T>
+void entropy() {
+    for (int n:{31,128,16385,32768}) {
+        loss_case<T>(n);
+        for (float eps:{0.f,.125f}) masked<T>(n,{-100,eps,.25f});
+    }
+    return;
+}
+
+template<class T>
 void check() {
-    matrices<T,T>(1280,1280,32,0);
+    entropy<T>();
+    matrices<T,T>(1280,1280,128,0);
+    matrices<T,T>(1280,512,256,0);
+    matrices<T,T>(17,31,2048,17);
     matrices<T,T>(65,71,129,17);
     matrices<T,T>(16,32,2048,0);
     for (int n:{31,128}) {
-        loss_case<T>(n);
         buffer<T> x(vector<T>(2*n,number<T>(1))),r(n),dx(2*n),b(n);
         view<T> a(x.ptr,{1,2*n}),y(r.ptr,{1,n}),g(dx.ptr,{1,2*n});
         for (auto kind:{activation::silu,activation::gelu,activation::tanh}) {
@@ -128,7 +137,16 @@ void check() {
             auto out=dx.read();
             expect(test::expand(out[0])>0 && test::expand(out[2*n-1])>0);
         }
+        buffer<T> u(vector<T>(n,number<T>(2))),v(vector<T>(n,number<T>(1))),q(n),t(n);
+        view<T> left(u.ptr,{1,n}),right(v.ptr,{1,n}),dg(q.ptr,{1,n}),du(t.ptr,{1,n});
+        for (auto kind:{activation::silu,activation::gelu,activation::tanh}) {
+            glu(left,right,y,kind);
+            glu_backward(y,left,right,dg,du,kind);
+            expect(test::expand(q.read()[0])>0 && test::expand(t.read().back())>0);
+        }
+        combine(left,right,y);
         combine(y,{},view<T>(b.ptr,{n}));
+        expect(test::expand(b.read()[0])==3);
     }
 #ifdef KITTENS_GFX938
     auto quant=[]<class F>() {
@@ -141,6 +159,10 @@ void check() {
         expect(a.read()==b.read() && l.read()[1].bits==r.read()[128].bits);
         quantize_transpose_fp8(v,y,yt,{a.ptr,{1}},{b.ptr,{1}},scaling::tensor);
         expect(a.read()[0]>0 && a.read()[0]==b.read()[0]);
+        view<T> tail(x.ptr+17,{17,33});
+        quantize_transpose_fp8(tail,view<F>(l.ptr,{17,33}),view<F>(r.ptr,{33,17}),
+                               {a.ptr,{1}},{b.ptr,{1}},scaling::tensor);
+        expect(a.read()[0]==b.read()[0]);
         return;
     };
     quant.template operator()<kittens::bf8>();
@@ -153,15 +175,20 @@ void check() {
 int main() {
     check<kittens::bf16>();
     check<kittens::half>();
-    loss_case<float>(35);
-    loss_case<float>(128);
+    entropy<float>();
 #ifdef KITTENS_GFX938
     using e4=kittens::fp8e4m3;
     using e5=kittens::bf8;
-    matrices<e4,e4>(65,71,129,17);
-    matrices<e4,e5>(65,71,129,17);
-    matrices<e5,e4>(65,71,129,17);
-    matrices<e5,e5>(65,71,129,17);
+    auto test_pair=[]<class A,class B>() {
+        matrices<A,B>(65,71,129,17);
+        matrices<A,B>(64,64,256,0);
+        matrices<A,B>(1280,1280,128,0);
+        return;
+    };
+    test_pair.template operator()<e4,e4>();
+    test_pair.template operator()<e4,e5>();
+    test_pair.template operator()<e5,e4>();
+    test_pair.template operator()<e5,e5>();
 #endif
     test::finish();
     std::cout << "PASS training matrices, activations and cross entropy\n";
