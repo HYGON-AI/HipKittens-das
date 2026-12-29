@@ -20,7 +20,18 @@ __device__ inline float exp2_fast(float x) {
 // Equal positive infinities carry the same weight. Empty partials are
 // discarded by the caller before selecting the running maximum.
 __device__ inline float weight(float x,float peak) {
-    return x==peak ? 1.f : exp2_fast((x-peak)*1.4426950408889634f);
+    float d=x==peak ? 0.f : x-peak;
+    return exp2_fast(d*1.4426950408889634f);
+}
+
+// One side is the peak. Only the smaller score needs an exponential.
+__device__ inline void weights(float top,float z,float m,float& a,float& w) {
+    float lo=__builtin_fminf(top,z);
+    float diff=lo==m ? 0.f : lo-m;
+    float e=exp2_fast(diff*1.4426950408889634f);
+    a=top==m ? 1.f : e;
+    w=z==m ? 1.f : e;
+    return;
 }
 
 __device__ inline F4 unpack(unsigned word,int format) {
@@ -108,8 +119,8 @@ template<int V> __global__ __launch_bounds__(512/V) void join_single(args p) {
         float z=p.part[entry];
         if (z==-INFINITY) continue;
         float m=__builtin_fmaxf(z,top);
-        float a=weight(top,m);
-        float w=weight(z,m);
+        float a,w;
+        weights(top,z,m,a,w);
         pack v;
         __builtin_memcpy(&v,p.part+n*p.splits+entry*512+d,sizeof(v));
 #pragma unroll
@@ -158,8 +169,8 @@ __global__ __launch_bounds__(D) void join_parts(args p) {
         float z=p.part[entry];
         if (z==-INFINITY) continue;
         float m=__builtin_fmaxf(z,top);
-        float a=weight(top,m);
-        float w=weight(z,m);
+        float a,w;
+        weights(top,z,m,a,w);
         sum=sum*a+w*p.part[n*p.splits+entry*D+d];
         den=den*a+w;
         top=m;
@@ -221,8 +232,8 @@ __global__ __launch_bounds__(64) void stream_forward(args p) {
             z=dot_sum(z)*scale[j];
             if (t>=low[j] && t<high[j] && z!=-INFINITY) {
                 float m=__builtin_fmaxf(top[j],z);
-                float u=weight(top[j],m);
-                float w=weight(z,m);
+                float u,w;
+                weights(top[j],z,m,u,w);
                 den[j]=den[j]*u+w;
                 top[j]=m;
                 acc[j][0]=acc[j][0]*u+a*w;

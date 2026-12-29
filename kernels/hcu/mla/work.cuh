@@ -167,8 +167,8 @@ __global__ __launch_bounds__(512/V) void reduce_work(args p,partials src,const i
             size_t row=size_t(off+(q-qs))*p.h+head;
             float z=src.logs[row];
             if (z==-INFINITY) continue;
-            float m=fmaxf(top,z);
-            float a=weight(top,m),w=weight(z,m);
+            float m=__builtin_fmaxf(top,z),a,w;
+            weights(top,z,m,a,w);
             pack v;
             __builtin_memcpy(&v,src.values+row*512+d,sizeof(v));
             sum=sum*a+v*w;
