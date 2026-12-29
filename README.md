@@ -412,11 +412,11 @@ tk_mla.dispatch_mla_paged_csr(q[:, 0], kv, out[:, 0], ptr, ptr*2, pages.flatten(
 
 ### v3.2 持久化调度
 
-[work.cuh](kernels/hcu/mla/work.cuh) 接收 int32 工作前缀 `work_indptr[workers+1]` 和 `work_info_set[works,8]`（也可展平）。每个工作组按前缀顺序遍历 32 字节记录。字段依次为 `batch_idx, partial_qo_loc, qo_start, qo_end, kv_start, kv_end, kv_offset, padding`。两段区间均为左闭右开，查询下标和页号数组下标均为全局位置。`kv_offset` 为本片之后的词元数，只有末片使用末页长度。因果模式下第 `i` 个查询再从片尾屏蔽 `max(0, qo_end-qo_start-1-i-kv_offset)` 个词元。此入口由工作表决定分片，不接受窗口、工作区或显式分片数。
+[work.cuh](kernels/hcu/mla/work.cuh) 接收 int32 工作前缀 `work_indptr[workers+1]` 和 `work_info_set[works,8]`（也可展平）。每个工作者按前缀顺序遍历 32 字节记录。长度为 1 的前缀表示零个工作者，仍执行参数校验。工作者内按 16 或 32 个头分组并行，各组只写自己的头区间。字段依次为 `batch_idx, partial_qo_loc, qo_start, qo_end, kv_start, kv_end, kv_offset, padding`。两段区间均为左闭右开，查询下标和页号数组下标均为全局位置。`kv_offset` 为本片之后的词元数，只有末片使用末页长度。因果模式下第 `i` 个查询再从片尾屏蔽 `max(0, qo_end-qo_start-1-i-kv_offset)` 个词元。此入口由工作表决定分片，不接受窗口、工作区或显式分片数。
 
-`partial_qo_loc < 0` 时直写最终结果，全部直出时可省略两个分片缓冲。否则从该位置起写入已归一化的 FP32 `split_output[S,H,512]` 和自然对数 `split_lse[S,H]`，也支持 [S,1,H,512] 和 [S,H,1]、[S,1,H,1]。调用方保证并发写入的行互斥，且归并只引用已生成的分片。
+`partial_qo_loc < 0` 时直写最终结果，全部直出时可省略两个分片缓冲。否则按词元计的起始位置写入已归一化的 FP32 输出与自然对数 LSE。每槽打包 M 个查询时，连续的 `split_output` 可用 [S,M*H,512] 或 [S,M,H,512]，`split_lse` 可用 [S,M*H] 或 [S,M,H]，也可在任一种 LSE 形状末尾追加长度为 1 的维度。两者共享 S 和 M，M 为正，S*M 不超过 `INT_MAX`。M=1 即单步布局。调用方保证并发写入的行互斥，且归并只引用已生成的分片。
 
-`tk_mla.reduce_mla_work_splits(split_output, split_lse, out, reduce_indptr, reduce_final_map, reduce_partial_map)` 对应 `hk_mla::reduce_work_splits`。每个 int32 `reduce_final_map[tiles,2]` 记录给出最终查询起止位置，`reduce_indptr[tiles+1]` 指向 `reduce_partial_map` 中各分片的首行。按表序用 LSE 加权归并，可传 `lse`、`lse_order` 和 `trusted_device_pointers`。空归并槽保留直出值，非空槽内负无穷分片权重为零。E4M3FN 归并输出可传 `out_scale`，只在最终写回时编码。
+`tk_mla.reduce_mla_work_splits(split_output, split_lse, out, reduce_indptr, reduce_final_map, reduce_partial_map)` 对应 `hk_mla::reduce_work_splits`。每个 int32 `reduce_final_map[tiles,2]` 记录给出最终查询起止位置，`reduce_indptr[tiles+1]` 指向 `reduce_partial_map` 中各分片的首行。按表序用 LSE 加权归并，可传 `lse`、`lse_order` 和 `trusted_device_pointers`。空归并槽保留直出值，非空槽内负无穷分片权重为零。若多片 LSE 同为正无穷，则只对这些分片等权归并，最终 LSE 为正无穷。E4M3FN 归并输出可传 `out_scale`，只在最终写回时编码。
 
 ## MoE 路由与分段 GEMM
 
