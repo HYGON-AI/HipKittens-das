@@ -60,6 +60,8 @@ struct panel {
                     auto ptr=base+size_t(y)*width+x;
                     if (!(uintptr_t(ptr)&15) && x+V<=width)
                         __builtin_memcpy(&v,__builtin_assume_aligned(ptr,16),16);
+                    else if (x+V<=width)
+                        __builtin_memcpy(&v,ptr,16);
                     else {
                         using unit=std::conditional_t<V==8,uint16_t,uint8_t>;
                         constexpr int D=V/4;
