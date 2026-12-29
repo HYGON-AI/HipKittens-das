@@ -40,7 +40,7 @@ inline int records(storage s,int width) {
     return s.rank==1 ? s.d[0]/width : s.d[0];
 }
 
-template<class T,bool Compressed>
+template<class T,int I,bool Compressed,bool Aligned>
 __global__ __launch_bounds__(256,1) void persistent(args p,const int* indptr,
                                                   const int* info,int works,partials dst) {
     // These bases survive the entire persistent loop. Keep them in vector
@@ -50,27 +50,30 @@ __global__ __launch_bounds__(256,1) void persistent(args p,const int* indptr,
         asm volatile("" : "+v"(p.q), "+v"(p.kv), "+v"(p.o), "+v"(p.lse),
                           "+v"(p.length), "+v"(p.table), "+v"(dst.values), "+v"(dst.logs),
                           "+v"(info), "+v"(p.tq), "+v"(p.h), "+v"(p.tk), "+v"(p.pages));
-        if constexpr (Compressed) {
-            asm volatile("" : "+v"(p.sq), "+v"(p.sk), "+v"(p.sv), "+v"(p.so),
-                              "+v"(p.io), "+v"(p.iq), "+v"(p.fq), "+v"(p.fo), "+v"(p.fk));
-        } else {
+        if constexpr (!Compressed) {
             p.fo=std::is_same_v<T,half>;
         }
     };
     pin();
+    constexpr int M=16*I;
+    int head=(blockIdx.y+blockIdx.z*gridDim.y)*M;
+    if (unsigned(head)>=unsigned(p.h)) return;
     p.packed=true;
     int token_order=p.token_major;
     auto read=sequence::scalar;
     int first=read(indptr+blockIdx.x),end=read(indptr+blockIdx.x+1);
     if (first<0 || end>works) return;
-    for (int i=first;i<end;++i) {
+    // Keep one loop live across the MMAC pipeline. Revisit a work record
+    // for its next query, then advance to the next record with step zero.
+    int step=0;
+    for (int i=first;i<end;) {
         asm volatile("" : "+v"(dst.tokens), "+v"(i), "+v"(end));
-        const int* item=info+size_t(i)*8;
+        const int* item=info+size_t(i++)*8;
         int b=read(item),part=read(item+1),qs=read(item+2),qe=read(item+3);
         int s=read(item+4),e=read(item+5),offset=read(item+6);
         if (unsigned(b)>=unsigned(p.b) || qs<0 || qs>=qe || qe>p.tq ||
             (part>=0 && part>dst.tokens-(qe-qs))) continue;
-        // All waves agree on both loop bounds, including empty and invalid pages.
+        // Invalid page metadata leaves the visible range empty.
         sequence seq{};
         if (s>=0 && e>s && e<=p.tk && offset>=0) {
             int tail=p.page==1 || offset ? p.page : read(p.length+b);
@@ -80,21 +83,22 @@ __global__ __launch_bounds__(256,1) void persistent(args p,const int* indptr,
                 seq.nk=int(tokens);
             }
         }
-        // The visible suffix ends at min(nk, nk + offset - (qe-1-query)).
-        seq.lo=-4LL*INT_MAX;
-        seq.hi=p.hi==0 ? int64_t(seq.nk)+offset+1-qe : 4LL*INT_MAX;
-        for (int64_t j=0;j<int64_t(qe-qs)*p.h;j+=16) {
-            asm volatile("" : "+v"(token_order));
-            p.token_major=token_order;
-            pin();
-            seq.base=qs*p.h+int(j);
-            seq.count=min(16,qe*p.h-seq.base);
-            size_t row=size_t(part)*p.h+j;
-            int stop=seq.clip(seq.hi+(seq.base+seq.count-1)/p.h);
-            decode::tile<T,1,true,Compressed,true>(p,seq,0,stop,
-                  part<0 ? nullptr : dst.values+row*512,part<0 ? nullptr : dst.logs+row);
-            __syncthreads();
-        }
+        // Each CTA owns disjoint heads for every query in this worker.
+        // Clipping the token count here removes the per-step window mask.
+        int q=qs+step;
+        if (q+1==qe) step=0;
+        else { ++step; --i; }
+        int skip=p.hi==0 ? max(0,qe-1-q-max(offset,0)) : 0;
+        int stop=max(0,seq.nk-skip);
+        asm volatile("" : "+v"(token_order));
+        p.token_major=token_order;
+        pin();
+        seq.base=q*p.h+head;
+        seq.count=min(M,p.h-head);
+        size_t row=(size_t(part)+(q-qs))*p.h+head;
+        decode::tile<T,I,true,Compressed,true,Aligned>(p,seq,0,stop,
+            part<0 ? nullptr : dst.values+row*512,part<0 ? nullptr : dst.logs+row);
+        __syncthreads();
     }
     return;
 }
@@ -116,8 +120,19 @@ inline void execute_work(storage q,storage kv,storage out,int fq,int fk,int fo,
     validate(dev,true,{v,l},{q,kv,pages.get(),lens.get(),sc.q.get(),sc.kv.get(),sc.v.get(),sc.out.get()});
     if (ptr.d[0]==1) return;
     auto launch=[&]<class T,bool F=false>() {
-        persistent<T,F><<<ptr.d[0]-1,256,0,opt.stream>>>(p,static_cast<int*>(ptr.ptr),
-                                                      static_cast<int*>(items.ptr),count,dst);
+        auto dispatch=[&]<int I,bool Aligned>() {
+            int groups=1+(p.h-1)/(16*I);
+            dim3 grid(ptr.d[0]-1,std::min(65535,groups),1+(groups-1)/65535);
+            persistent<T,I,F,Aligned><<<grid,256,0,opt.stream>>>(p,static_cast<int*>(ptr.ptr),
+                                                        static_cast<int*>(items.ptr),count,dst);
+            return;
+        };
+        if ((uintptr_t(p.q)|uintptr_t(p.kv))%16) dispatch.template operator()<1,false>();
+        // When even the fine grid fits in one round, expose more head
+        // groups. Larger grids amortize one cache panel across 32 heads.
+        else if (p.h>=32 && int64_t(ptr.d[0]-1)*(1+(p.h-1)/16)>cu)
+            dispatch.template operator()<2,true>();
+        else dispatch.template operator()<1,true>();
         return;
     };
 #ifdef KITTENS_GFX938
@@ -133,15 +148,19 @@ inline void execute_work(storage q,storage kv,storage out,int fq,int fk,int fo,
 }
 
 // One block per output tile/head. Iterate in map order, with no atomic sums.
-static __global__ __launch_bounds__(512) void reduce_work(args p,partials src,const int* ptr,
+template<int V>
+__global__ __launch_bounds__(512/V) void reduce_work(args p,partials src,const int* ptr,
             const int* ranges,const int* offsets,int entries) {
-    int tile=blockIdx.x/p.h,head=blockIdx.x%p.h,d=threadIdx.x;
+#pragma clang fp contract(off)
+    using pack=float __attribute__((ext_vector_type(V)));
+    int tile=blockIdx.x/p.h,head=blockIdx.x%p.h,d=threadIdx.x*V;
     int s=ptr[tile],e=ptr[tile+1];
     if (s<0 || e<=s || e>entries) return; // unused slot, may already be a direct output
     int qs=ranges[size_t(tile)*2],qe=ranges[size_t(tile)*2+1];
     if (qs<0 || qe<=qs || qe>p.tq) return;
     for (int q=qs;q<qe;++q) {
-        float top=-INFINITY,den=0.f,sum=0.f;
+        float top=-INFINITY,den=0.f;
+        pack sum{};
         for (int j=s;j<e;++j) {
             int off=offsets[j];
             if (off<0 || off>src.tokens-(qe-qs)) continue;
@@ -150,11 +169,16 @@ static __global__ __launch_bounds__(512) void reduce_work(args p,partials src,co
             if (z==-INFINITY) continue;
             float m=fmaxf(top,z);
             float a=weight(top,m),w=weight(z,m);
-            sum=sum*a+src.values[row*512+d]*w;
+            pack v;
+            __builtin_memcpy(&v,src.values+row*512+d,sizeof(v));
+            sum=sum*a+v*w;
             den=den*a+w;
             top=m;
         }
-        output(p,q*p.h+head,d,den ? sum/den : 0.f,den ? top+logf(den) : -INFINITY);
+        int row=q*p.h+head;
+#pragma unroll
+        for (int i=0;i<V;++i) store(p,row,d+i,den ? sum[i]/den : 0.f);
+        if (!d && p.lse) p.lse[lse_index(p,row)]=den ? top+logf(den) : -INFINITY;
     }
     return;
 }
@@ -173,11 +197,17 @@ inline void execute_reduce(storage out,int fo,view<float> split,view<float> logs
     set_lse(p,opt.lse.get(),opt.lse_order);
     auto src=buffers(v,l,p.h);
     int dev=device(opt);
-    units(dev);
+    int cu=units(dev);
     validate(dev,opt.trusted_device_pointers,{out,opt.lse.get()},{v,l,r,f,o,a});
     if (r.d[0]==1) return;
-    reduce_work<<<(r.d[0]-1)*p.h,512,0,opt.stream>>>(p,src,static_cast<int*>(r.ptr),
-        static_cast<int*>(f.ptr),static_cast<int*>(o.ptr),o.d[0]);
+    int blocks=(r.d[0]-1)*p.h;
+    auto launch=[&]<int V>() {
+        reduce_work<V><<<blocks,512/V,0,opt.stream>>>(p,src,static_cast<int*>(r.ptr),
+            static_cast<int*>(f.ptr),static_cast<int*>(o.ptr),o.d[0]);
+        return;
+    };
+    if (blocks<=cu) launch.template operator()<1>();
+    else launch.template operator()<4>();
     HK_CHECK(hipGetLastError());
     return;
 }

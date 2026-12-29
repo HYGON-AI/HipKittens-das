@@ -268,16 +268,18 @@ struct sequence {
     const int* table;
     __device__ static int scalar(const int* x) { return int(__builtin_amdgcn_readfirstlane(*x)); }
 
+    __device__ void csr(const args& p,int b,int s,int e,int tail) {
+        nk=0;
+        table=p.table;
+        if (s<0 || s>=e || e>p.tk || (!b && s) || tail<1 || tail>p.page) return;
+        table+=s;
+        nk=int(min(int64_t(p.nk),int64_t(e-s-1)*p.page+tail));
+        return;
+    }
+
     __device__ void pages(const args& p,int b) {
         if (p.ck) {
-            int s=scalar(p.ck+b),e=scalar(p.ck+b+1);
-            nk=0;
-            table=p.table;
-            int tail=p.length ? scalar(p.length+b) : 1;
-            if (s<0 || s>=e || e>p.tk || (!b && s)) return;
-            if (tail<1 || tail>p.page) return;
-            table+=s;
-            nk=int(min(int64_t(p.nk),int64_t(e-s-1)*p.page+tail));
+            csr(p,b,scalar(p.ck+b),scalar(p.ck+b+1),p.length ? scalar(p.length+b) : 1);
         } else {
             nk=scalar(p.length+b);
             if (unsigned(nk)>unsigned(p.nk)) nk=0;
@@ -289,10 +291,24 @@ struct sequence {
     // A one-step packed batch needs no prefix search, even with empty queries.
     template<int M> __device__ bool single(const args& p) {
         int per=1+(p.h-1)/M,b=blockIdx.x/per,head=(blockIdx.x%per)*M;
-        int qs=p.cq ? scalar(p.cq+b) : b;
-        int qe=p.cq ? scalar(p.cq+b+1) : 0;
-        int end=p.cq ? scalar(p.cq+p.b) : 0;
-        pages(p,b);
+        int qs=b,qe=0,end=0;
+        if (p.ck) {
+            // Both prefixes are required for CSR. Issue the independent reads
+            // before checking any of their values. The views can be 4B aligned.
+            int s=scalar(p.ck+b),e=scalar(p.ck+b+1);
+            qs=scalar(p.cq+b);
+            qe=scalar(p.cq+b+1);
+            end=scalar(p.cq+p.b);
+            int tail=p.length ? scalar(p.length+b) : 1;
+            csr(p,b,s,e,tail);
+        } else {
+            if (p.cq) {
+                qs=scalar(p.cq+b);
+                qe=scalar(p.cq+b+1);
+                end=scalar(p.cq+p.b);
+            }
+            pages(p,b);
+        }
         if (p.cq && (unsigned(end)>unsigned(p.active_tq) || unsigned(qs)>=unsigned(end) ||
                      (!b && qs) || qe!=qs+1)) return false;
         base=qs*p.h+head;
@@ -357,8 +373,16 @@ struct sequence {
     }
     __device__ int64_t address(const args& p,int t) const {
         if (!p.page) return ks+t;
-        int ix=t/p.page,id=table[ix];
-        return unsigned(id)<unsigned(p.pages) ? int64_t(id)*p.page+(t%p.page) : -1;
+        int ix,off;
+        if (p.shift>=0) {
+            ix=t>>p.shift;
+            off=t&(p.page-1);
+        } else {
+            ix=t/p.page;
+            off=t%p.page;
+        }
+        int id=table[ix];
+        return unsigned(id)<unsigned(p.pages) ? int64_t(id)*p.page+off : -1;
     }
 };
 } // namespace detail

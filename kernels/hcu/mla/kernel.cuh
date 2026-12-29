@@ -111,9 +111,11 @@ inline void execute(storage q,storage k,storage o,int fq,int fk,int fo,index idx
     else matrix<half>(p,grid,m,opt.stream);
     HK_CHECK(hipGetLastError());
     if (p.splits>1) {
-        if (p.cq && p.page && p.nq==1 && p.b<=65535)
-            join_single<4><<<dim3(p.h,p.b),512/4,0,opt.stream>>>(p);
-        else join_parts<512><<<p.h*p.active_tq,512,0,opt.stream>>>(p);
+        if (p.cq && p.page && p.nq==1 && p.b<=65535) {
+            dim3 jobs(p.h,p.b);
+            if (p.active_tq*p.h<=cu) join_single<1><<<jobs,512,0,opt.stream>>>(p);
+            else join_single<4><<<jobs,128,0,opt.stream>>>(p);
+        } else join_parts<512><<<p.h*p.active_tq,512,0,opt.stream>>>(p);
         HK_CHECK(hipGetLastError());
     }
     if (mem) mem->release();

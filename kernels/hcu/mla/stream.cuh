@@ -126,6 +126,7 @@ template<int V> __global__ __launch_bounds__(512/V) void join_single(args p) {
 // Normalized FP32 partials. The merge order is independent of scheduling.
 template<int D>
 __global__ __launch_bounds__(D) void join_parts(args p) {
+#pragma clang fp contract(off)
     int row=blockIdx.x, d=threadIdx.x;
     if (p.cq) {
         int end_q=__builtin_amdgcn_readfirstlane(p.cq[p.b]);

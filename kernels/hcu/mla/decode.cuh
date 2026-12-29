@@ -159,7 +159,7 @@ __device__ inline duplet probabilities(F4 v,unsigned mask,float scale,
 
 // Four waves split 512+64 columns. Each tile holds one or two groups of
 // 16 heads. With two groups, waves 0 and 1 each own one online softmax.
-template<class T,int I,bool General,bool Compressed,bool Work=false>
+template<class T,int I,bool General,bool Compressed,bool Work=false,bool Aligned=false>
 __device__ __forceinline__ void tile(const args& p,const sequence& seq,int start,int n,
                                       float* partial_out=nullptr,float* partial_lse=nullptr) {
     static_assert(I==1 || I==2);
@@ -183,7 +183,7 @@ __device__ __forceinline__ void tile(const args& p,const sequence& seq,int start
     rt_base<T,row_l> rope[I];
     accumulator o[I][8]{};
     float top[I],den[I]{};
-    batch<T,Compressed,Work> next;
+    batch<T,Compressed,Work && !Aligned> next;
     auto get=[&](int step) {
         if (step>=last) return -1;
         int token=step*16+r;
@@ -202,7 +202,7 @@ __device__ __forceinline__ void tile(const args& p,const sequence& seq,int start
     for (int i=0;i<I;++i) {
         top[i]=-INFINITY;
         int row=seq.base+min(index(i)*16+r,seq.count-1);
-        if constexpr (General) {
+        if constexpr (General && !Work) {
             low[i]=seq.clip(seq.lo+row/p.h)-start;
             high[i]=seq.clip(seq.hi+row/p.h)-start;
         }
@@ -219,8 +219,8 @@ __device__ __forceinline__ void tile(const args& p,const sequence& seq,int start
         } else {
             auto src=static_cast<const T*>(p.q)+pos;
 #pragma unroll
-            for (int d=0;d<4;++d) q[i][d]=wide<T,Work>(src+128*w+32*d+8*u);
-            rope[i]=narrow<T,Work>(src+512+16*w+4*u);
+            for (int d=0;d<4;++d) q[i][d]=wide<T,Work && !Aligned>(src+128*w+32*d+8*u);
+            rope[i]=narrow<T,Work && !Aligned>(src+512+16*w+4*u);
         }
     }
 #pragma unroll 1
@@ -269,7 +269,7 @@ __device__ __forceinline__ void tile(const args& p,const sequence& seq,int start
             F4 v=dots[0];
             if constexpr (I==1) v=s[3][l];
             v=(v+s[0][l])+(s[1][l]+s[2][l]);
-            if constexpr (General) {
+            if constexpr (General && !Work) {
                 int a=min(16,max(0,low[0]-16*step));
                 int b=min(16,max(0,high[0]-16*step));
                 mask&=((1u<<b)-1)&~((1u<<a)-1);

@@ -159,6 +159,7 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
     if (!seq.init<M>(p)) return;
     int first,end;
     seq.range<K>(p,first,end);
+    asm volatile("" : "+v"(p.active_tq), "+v"(p.tq), "+v"(p.fo), "+v"(p.io), "+v"(p.sv), "+v"(p.splits));
     panel<T,Waves,Native> query[I];
     accumulator o[I][D]{};
     float top[I],den[I]{},scale[I];
