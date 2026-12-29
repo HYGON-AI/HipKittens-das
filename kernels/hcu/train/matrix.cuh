@@ -16,7 +16,7 @@ struct matrix {
     void* out;
     size_t da,db,dy,batches;
     int m,n,k,splits;
-    bool outer_a,outer_b,fp32,fp16;
+    bool fp32,fp16;
     const float *sa,*sb;
     size_t ba,bb;
     scaling mode;
@@ -27,98 +27,112 @@ struct matrix {
 using packet=unsigned __attribute__((ext_vector_type(4)));
 using pair=arch::byte_pair;
 
-// Each lane reads one continuous 16-byte packet, including in the two
-// weight-gradient panels. Exchange one row/column bit per butterfly step.
-// For outer K, a wave reads 64 columns from 8 or 16 adjacent rows.
-template<int V,int Bit=1>
-__device__ inline packet exchange(packet p,int r) {
-    using unit=std::conditional_t<V==8,uint16_t,uint8_t>;
-    using whole=unit __attribute__((ext_vector_type(V)));
-    using part=unit __attribute__((ext_vector_type(V/2)));
-    whole v=__builtin_bit_cast(whole,p);
-    part s{};
-    bool hi=r&Bit;
-#pragma unroll
-    for (int j=0;j<V/2;++j) {
-        int i=j+j/Bit*Bit;
-        s[j]=hi ? v[i] : v[i+Bit];
-    }
-    auto z=__builtin_bit_cast(pair,s);
-    z[0]=__shfl_xor(z[0],(64/V)*Bit,64);
-    z[1]=__shfl_xor(z[1],(64/V)*Bit,64);
-    s=__builtin_bit_cast(part,z);
-#pragma unroll
-    for (int j=0;j<V/2;++j) {
-        int i=j+j/Bit*Bit;
-        v[i]=hi ? s[j] : v[i];
-        v[i+Bit]=hi ? v[i+Bit] : s[j];
-    }
-    packet y=__builtin_bit_cast(packet,v);
-    if constexpr (Bit*2<V) return exchange<V,Bit*2>(y,r);
-    else return y;
-}
-
-template<class T> struct strip {
-    static constexpr int V=16/sizeof(T),BK=4*V;
-    using stage=st<T,64,BK>;
-    // Scatter the high row bits over the eight 16-byte bank groups.
-    // The mapping is a permutation within each MMAC row fragment.
-    __device__ static int map_row(int r) {
-        if constexpr (V==8) return r ^ ((r>>4)&1) ^ ((r>>3)&4);
-        else return r ^ ((r>>2)&12);
-    }
+// Each outer-K wave reads 64 adjacent columns per row. Split these
+// into two 32-column panels and flip bank bit 4 for the second panel.
+// The matrix read reverses that XOR and returns two columns 16 apart.
+template<class T,bool Outer,int Side,int Threads,bool Aligned>
+struct panel {
+    static constexpr int V=16/sizeof(T),Q=64/V,Count=Side*Q/Threads;
+    static constexpr int Depth=32/sizeof(T);
+    static_assert(Count>0 && Side*Q%Threads==0);
+    packet data[Count];
     const T* base;
-    size_t x,y,rows,cols;
-    bool outer;
-    __device__ void init(const T* ptr,size_t start,int dim,int k,bool trans) {
-        int id=threadIdx.x;
-        int r=id/4,u=id%4;
-        base=ptr;
-        outer=trans;
-        x=trans ? (id%256)/(64/V) : start+r;
-        y=trans ? start+id/256*64+id%(64/V)*V : u*V;
-        rows=trans ? k : dim;
-        cols=trans ? dim : k;
-        return;
-    }
-    __device__ packet fetch(size_t k) const {
-        size_t i=x+(outer ? k : 0),j=y+(outer ? 0 : k);
-        packet v{};
-        if (i<rows && j<cols) {
-            auto p=base+i*cols+j;
-            if (!(uintptr_t(p)&15) && j+V<=cols)
-                __builtin_memcpy(&v,__builtin_assume_aligned(p,16),16);
-            else {
-                using unit=std::conditional_t<V==8,uint16_t,uint8_t>;
-                using bits=unit __attribute__((ext_vector_type(V)));
-                bits raw{};
+    unsigned origin,dim,k;
+    __device__ void fetch(unsigned step) {
 #pragma unroll
-                for (int h=0;h<V;++h)
-                    raw[h]=j+h<cols ? __builtin_bit_cast(unit,p[h]) : 0;
-                v=__builtin_bit_cast(packet,raw);
+        for (int i=0;i<Count;++i) {
+            int id=threadIdx.x+Threads*i;
+            unsigned r=id/Q%64,u=id%Q*V,band=id/Q/64*64;
+            unsigned y=Outer ? step+r : origin+band+r;
+            unsigned x=Outer ? origin+band+u : step+u;
+            unsigned width=Outer ? dim : k;
+            unsigned height=Outer ? k : dim;
+            if constexpr (Aligned) {
+                // Padding rows may reuse the final input row. They are
+                // never allowed to contribute to a live output.
+                if constexpr (!Outer) y=min(y,height-1);
+                if constexpr (Outer) x=min(x,width-V);
+                auto ptr=base+size_t(y)*width+x;
+                __builtin_memcpy(&data[i],__builtin_assume_aligned(ptr,16),16);
+            } else {
+                packet v{};
+                if (y<height && x<width) {
+                    auto ptr=base+size_t(y)*width+x;
+                    if (!(uintptr_t(ptr)&15) && x+V<=width)
+                        __builtin_memcpy(&v,__builtin_assume_aligned(ptr,16),16);
+                    else {
+                        using unit=std::conditional_t<V==8,uint16_t,uint8_t>;
+                        constexpr int D=V/4;
+#pragma unroll
+                        for (int l=0;l<4;++l) {
+                            unsigned word=0;
+#pragma unroll 1
+                            for (int j=0;j<D;++j) {
+                                int u=l*D+j;
+                                if (x+u<width)
+                                    word|=unsigned(__builtin_bit_cast(unit,ptr[u]))<<(j*32/D);
+                            }
+                            v[l]=word;
+                        }
+                    }
+                }
+                data[i]=v;
             }
         }
-        return v;
-    }
-    __device__ void commit(unsigned* sm,packet v) const {
-        int id=threadIdx.x;
-        int r=id/4,u=id%4;
-        if (outer) {
-            int i=(id%64)/(64/V);
-            v=exchange<V>(v,i);
-            r=id/256*64+id%(64/V)*V+i;
-            u=id/64%4;
-        }
-        int pos=stage::index((map_row(r)*4+u)*V)*sizeof(T)/4;
-        if (pos&2) v=v.zwxy;
-        __builtin_memcpy(__builtin_assume_aligned(sm+(pos&~3),16),&v,16);
         return;
     }
-    __device__ static pair get(unsigned* sm,int r,int k) {
-        int j=map_row(r+laneid()%16)*BK+k*(BK/2)+(laneid()/16)*(BK/8);
-        pair v;
-        __builtin_memcpy(&v,__builtin_assume_aligned(sm+stage::index(j)*sizeof(T)/4,8),8);
-        return v;
+    __device__ void commit(unsigned* sm) const {
+#pragma unroll
+        for (int i=0;i<Count;++i) {
+            int id=threadIdx.x+i*Threads,pos;
+            auto v=data[i];
+            if constexpr (Outer) {
+                int h=id/(Q/2)%2;
+                int lane=(id/Q)%Depth*(Q/2)+id%(Q/2);
+                // A panel occupies 64 packets for 16 or 32 rows.
+                pos=(id/128*2+h)*64+(lane^(h*4));
+            } else {
+                // Interleave the eight-byte groups across the bank set.
+                int row=id/Q;
+                int x=(id*2)^((row/(2/sizeof(T)))%(Q*2));
+                if (x&1) v=v.zwxy;
+                pos=x/2;
+            }
+            __builtin_memcpy(__builtin_assume_aligned(sm+4*pos,16),&v,16);
+        }
+        return;
+    }
+    template<int H>
+    __device__ static void read(const unsigned* sm,int offset,int step,pair (&frag)[H]) {
+        if constexpr (Outer) {
+            packet temp[H/2];
+#pragma unroll
+            for (int i=0;i<H/2;++i) {
+                int col=offset+i*32;
+                int h=col/32%2;
+                int pos=((col/64*Q/2+step)*2+h)*64+(laneid()^(h*4));
+                unsigned addr=unsigned(reinterpret_cast<uintptr_t>(sm+4*pos));
+                if constexpr (sizeof(T)==2)
+                    asm volatile("ds_read_m32x16_b16 %0,%1" : "=v"(temp[i]) : "v"(addr) : "memory");
+#ifdef KITTENS_GFX938
+                else
+                    asm volatile("ds_read_m32x32_b8 %0,%1" : "=v"(temp[i]) : "v"(addr) : "memory");
+#endif
+            }
+#pragma unroll
+            for (int i=0;i<H/2;++i) {
+                asm volatile("s_waitcnt lgkmcnt(0)" : "+v"(temp[i]) :: "memory");
+                __builtin_memcpy(&frag[2*i],&temp[i],16);
+            }
+        } else {
+#pragma unroll
+            for (int i=0;i<H;++i) {
+                int r=offset+16*i+laneid()%16;
+                int pos=r*2*Q+((step*4+laneid()/16)^((r/(2/sizeof(T)))%(2*Q)));
+                __builtin_memcpy(&frag[i],__builtin_assume_aligned(sm+pos*2,8),8);
+            }
+        }
+        return;
     }
 };
 
@@ -156,152 +170,250 @@ __device__ inline void result(matrix p,size_t i,float x) {
     return;
 }
 
-template<class A,class B>
-__global__ __launch_bounds__(256,2) void tiled(matrix p,size_t tasks) {
-    alignas(16) __shared__ unsigned sm[2048];
-    constexpr int step=strip<A>::BK;
-    int mi=threadIdx.x/128*32,ni=threadIdx.x/64%2*32;
-    unsigned mc=(p.m+63u)/64,nc=(p.n+63u)/64,ng=(p.k+127u)/128;
-    size_t t=blockIdx.x+size_t(gridDim.x)*(blockIdx.y+size_t(gridDim.y)*blockIdx.z);
-    if (t<tasks) {
-        size_t batch=t/(size_t(mc)*nc*p.splits);
-        unsigned row=t/nc%mc*64,col=t%nc*64,part=t/(size_t(mc)*nc)%p.splits;
-        asm volatile("" : "+v"(row), "+v"(col));
-        unsigned first=ng*part/p.splits*128,end=min(unsigned(p.k),ng*(part+1)/p.splits*128);
-        if constexpr (sizeof(A)==1) asm volatile("" : "+v"(batch));
-        strip<A> a;
-        strip<B> b;
-        a.init(static_cast<const A*>(p.a)+batch*p.da,row,p.m,p.k,p.outer_a);
-        b.init(static_cast<const B*>(p.b)+batch*p.db,col,p.n,p.k,p.outer_b);
-        arch::f32x4 sums[2][2]{},acc[2][2]{};
-        packet av=a.fetch(first),bv=b.fetch(first);
-        for (unsigned k=first;k<end;k+=step) {
-            __syncthreads();
-            a.commit(sm,av);
-            b.commit(sm+1024,bv);
-            if (k+step<end) {
-                av=a.fetch(k+step);
-                bv=b.fetch(k+step);
-            }
-            __syncthreads();
+// Reuse the panels as private 16 x 32 wave bands. On the native layout
+// each lane contributes one of four interleaved columns. On col_l the
+// four rows are consecutive, with adjacent lanes owning adjacent columns.
+#ifdef KITTENS_GFX936
+constexpr bool native=true;
+#else
+constexpr bool native=false;
+#endif
+__device__ inline unsigned encode(float a,float b,bool fp16) {
+    asm volatile("" : "+v"(a), "+v"(b));
+    if (fp16) return arch::fp16_pair_bits(a,b);
+#ifdef KITTENS_GFX936
+    return unsigned(arch::bf16_bits(a))|(unsigned(arch::bf16_bits(b))<<16);
+#else
+    return arch::bf16_pair_bits(a,b);
+#endif
+}
+__device__ inline int word(int r,int c) {
+    return 16*r+(c^(((r>>2)&1)*8));
+}
+
+template<int I,int J>
+__device__ inline void write(matrix p,unsigned* sm,size_t batch,int part,unsigned row,unsigned col,
+                             const arch::f32x4 (&acc)[I][J]) {
+    unsigned* mem=sm+warpid()*512;
+    int id=laneid(),r=id%16,q=id/16;
+    bool wide=p.part || p.fp32;
+    auto dst=p.part ? static_cast<void*>(p.part) : p.out;
+    size_t start=p.part ? (part*p.batches+batch)*p.m*p.n : batch*p.dy;
+    int width=wide ? 4 : 8;
+    if (p.n%width || ((uintptr_t(dst)+start*(wide ? 4 : 2))&15)) {
 #pragma unroll
-            for (int s=0;s<2;++s) {
-                pair l[2],r[2];
+        for (int i=0;i<I;++i)
 #pragma unroll
-                for (int j=0;j<2;++j) {
-                    l[j]=a.get(sm,mi+16*j,s);
-                    r[j]=b.get(sm+1024,ni+16*j,s);
+            for (int j=0;j<J;++j)
+#pragma unroll
+                for (int s=0;s<4;++s) {
+                    unsigned y=row+16*i+dr(s),x=col+16*j+dc(s);
+                    if (y>=unsigned(p.m) || x>=unsigned(p.n)) continue;
+                    size_t off=start+size_t(y)*p.n+x;
+                    if (p.part) p.part[off]=acc[i][j][s];
+                    else result(p,off,acc[i][j][s]);
                 }
+        return;
+    }
 #pragma unroll
-                for (int i=0;i<2;++i)
+    for (int i=0;i<I;++i)
 #pragma unroll
-                    for (int j=0;j<2;++j)
-                        acc[i][j]=dot<A,B>(l[i],r[j],acc[i][j]);
+        for (int j=0;j<J;j+=2) {
+            if (wide) {
+#pragma unroll
+                for (int k=0;k<2;++k)
+#pragma unroll
+                    for (int s=0;s<4;++s)
+                        mem[256*k+64*s+16*(native ? q^s : q)+r]=__float_as_uint(acc[i][j+k][s]);
+                arch::wait_lds();
+#pragma unroll
+                for (int k=0;k<2;++k) {
+                    packet v;
+                    if constexpr (native) {
+#pragma unroll
+                        for (int l=0;l<4;++l) v[l]=mem[256*k+64*q+16*(l^q)+r];
+                    } else __builtin_memcpy(&v,__builtin_assume_aligned(mem+256*k+id*4,16),16);
+                    unsigned y=row+16*i+(native ? r : 4*(r/4)+q);
+                    unsigned x=col+16*(j+k)+(native ? 4*q : 4*(r%4));
+                    if (y<unsigned(p.m) && x<unsigned(p.n)) {
+                        auto ptr=static_cast<float*>(dst)+start+size_t(y)*p.n+x;
+                        __builtin_memcpy(__builtin_assume_aligned(ptr,16),&v,16);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int k=0;k<2;++k)
+#pragma unroll
+                    for (int l=0;l<2;++l) {
+                        auto v=acc[i][j+k];
+                        unsigned u=encode(v[2*l],v[2*l+1],p.fp16);
+                        if constexpr (native) mem[128*k+64*l+16*(q^l)+r]=u;
+                        else {
+                            unsigned t=arch::swap_neighbor_lanes(u);
+                            unsigned w=(r&1) ? ((u&0xffff0000u)|(t>>16)) : ((u&65535u)|(t<<16));
+                            mem[word(4*q+2*l+(r&1),8*k+r/2)]=w;
+                        }
+                    }
+                arch::wait_lds();
+                packet v;
+                unsigned y,x;
+                if constexpr (native) {
+                    int k=q/2,l=q%2;
+                    unsigned u[4];
+#pragma unroll
+                    for (int h=0;h<4;++h) u[h]=mem[128*k+64*l+16*(h^l)+r];
+#pragma unroll
+                    for (int h=0;h<2;++h) {
+                        v[h]=(u[2*h]&65535u)|(u[2*h+1]<<16);
+                        v[h+2]=(u[2*h]>>16)|(u[2*h+1]&0xffff0000u);
+                    }
+                    y=row+16*i+r;
+                    x=col+16*(j+k)+8*l;
+                } else {
+                    __builtin_memcpy(&v,__builtin_assume_aligned(mem+word(id/4,id%4*4),16),16);
+                    y=row+16*i+id/4;
+                    x=col+16*j+id%4*8;
+                }
+                if (y<unsigned(p.m) && x<unsigned(p.n)) {
+                    auto ptr=static_cast<unsigned char*>(dst)+(start+size_t(y)*p.n+x)*2;
+                    __builtin_memcpy(__builtin_assume_aligned(ptr,16),&v,16);
+                }
             }
-            if constexpr (sizeof(A)==1) {
-                if (p.mode==scaling::block128 && ((k+step)%128==0 || k+step>=end)) {
-#pragma unroll
-                    for (int i=0;i<2;++i)
-#pragma unroll
-                        for (int j=0;j<2;++j)
-#pragma unroll
-                            for (int v=0;v<4;++v) {
-                                auto y=min(row+mi+16*i+dr(v),unsigned(p.m-1));
-                                auto x=min(col+ni+16*j+dc(v),unsigned(p.n-1));
-                                float sa=p.sa[batch*p.ba+size_t(y)*ng+k/128];
-                                float sb=p.sb[batch*p.bb+size_t(p.vectors ? x : x/128)*ng+k/128];
-                                sums[i][j][v]=__builtin_fmaf(acc[i][j][v],sa*sb,sums[i][j][v]);
-                                acc[i][j][v]=0;
-                            }
+            if (i+1<I || j+2<J) arch::wait_lds();
+        }
+    return;
+}
+
+// One packet per lane per KiB, with the next K panel in registers
+// while the current LDS panel feeds the two or four MMAC depth steps.
+template<class A,class B,bool OuterA,bool OuterB,int M,int N,bool Aligned,
+         int WM=(M>=128 ? 64 : 32),int WN=(M>=256 ? 64 : 32),int Threads=(M/WM)*(N/WN)*64>
+__global__ __launch_bounds__(Threads,1) void tiles(matrix p,size_t tasks) {
+    constexpr int I=WM/16,J=WN/16,Q=sizeof(A)*4;
+    constexpr bool Byte=sizeof(A)==1;
+    static_assert((M+N)*Q*4>=Threads/64*512);
+    alignas(16) __shared__ unsigned sm[(M+N)*Q*4];
+    __shared__ float scale[Byte ? M+N : 1];
+    size_t task=blockIdx.x+size_t(gridDim.x)*(blockIdx.y+size_t(gridDim.y)*blockIdx.z);
+    if (task>=tasks) return;
+    unsigned mc=(p.m+M-1u)/M,nc=(p.n+N-1u)/N,ng=(p.k+127u)/128;
+    size_t batch=0;
+    unsigned part=0,block=unsigned(task);
+    if (p.batches>1 || p.splits>1 || task>UINT_MAX) {
+        size_t plane=size_t(mc)*nc;
+        batch=task/plane/p.splits;
+        part=task/plane%p.splits;
+        block=unsigned(task%plane);
+    }
+    unsigned row=block/nc*M,col=block%nc*N;
+    if (size_t(mc)*nc>UINT_MAX) {
+        row=task/nc%mc*M;
+        col=task%nc*N;
+    }
+    // Avoid hoisting uniform scale and store offsets across a long
+    // masked loop. These values are lane-local until the epilogue.
+    if constexpr (!Aligned) {
+        asm volatile("" : "+v"(row), "+v"(col));
+        if constexpr (Byte)
+            asm volatile("" : "+v"(batch), "+v"(p.da), "+v"(p.db),
+                              "+v"(p.ba), "+v"(p.bb), "+v"(p.dy));
+    }
+    unsigned first=ng*part/p.splits*128,end=min(unsigned(p.k),ng*(part+1)/p.splits*128);
+    int mi=warpid()/(N/WN)*WM,ni=warpid()%(N/WN)*WN;
+    panel<A,OuterA,M,Threads,Aligned> a{{},static_cast<const A*>(p.a)+batch*p.da,row,unsigned(p.m),unsigned(p.k)};
+    panel<B,OuterB,N,Threads,Aligned> b{{},static_cast<const B*>(p.b)+batch*p.db,col,unsigned(p.n),unsigned(p.k)};
+    unsigned* right=sm+M*Q*4;
+    arch::f32x4 sums[I][J]{},acc[I][J]{};
+    a.fetch(first);
+    b.fetch(first);
+    for (unsigned k=first;k<end;k+=64) {
+        __syncthreads();
+        a.commit(sm);
+        b.commit(right);
+        if constexpr (Byte) {
+            bool grouped=p.mode==scaling::block128;
+            if (grouped ? k%128==0 : k==first) {
+                int t=threadIdx.x;
+                size_t stride=grouped ? ng : 1,g=grouped ? k/128 : 0;
+                if (t<M) {
+                    unsigned r=min(row+t,unsigned(p.m-1));
+                    scale[t]=p.sa[batch*p.ba+(p.mode==scaling::tensor ? 0 : r*stride)+g];
+                }
+                if (t<N) {
+                    unsigned c=min(col+t,unsigned(p.n-1));
+                    if (grouped && !p.vectors) c/=128;
+                    scale[M+t]=p.sb[batch*p.bb+(p.mode==scaling::tensor ? 0 : c*stride)+g];
                 }
             }
         }
+        if (k+64<end) {
+            a.fetch(k+64);
+            b.fetch(k+64);
+        }
+        __syncthreads();
 #pragma unroll
-        for (int i=0;i<2;++i)
+        for (int step=0;step<Q/2;++step) {
+            pair l[I],r[J];
+            a.read(sm,mi,step,l);
+            b.read(right,ni,step,r);
 #pragma unroll
-            for (int j=0;j<2;++j)
+            for (int i=0;i<I;++i)
+#pragma unroll
+                for (int j=0;j<J;++j)
+                    acc[i][j]=dot<A,B>(l[i],r[j],acc[i][j]);
+        }
+        if constexpr (Byte) {
+            if (p.mode==scaling::block128 && ((k+64)%128==0 || k+64>=end)) {
+#pragma unroll
+                for (int i=0;i<I;++i)
+#pragma unroll
+                    for (int j=0;j<J;++j)
+#pragma unroll
+                        for (int v=0;v<4;++v) {
+                            float g=scale[mi+16*i+dr(v)]*scale[M+ni+16*j+dc(v)];
+                            sums[i][j][v]=__builtin_fmaf(acc[i][j][v],g,sums[i][j][v]);
+                            acc[i][j][v]=0;
+                        }
+            }
+        }
+    }
+    if constexpr (Byte) {
+#pragma unroll
+        for (int i=0;i<I;++i)
+#pragma unroll
+            for (int j=0;j<J;++j)
 #pragma unroll
                 for (int v=0;v<4;++v) {
-                    size_t r=row+mi+16*i+dr(v),c=col+ni+16*j+dc(v);
-                    if (r>=size_t(p.m) || c>=size_t(p.n)) continue;
-                    float z=acc[i][j][v];
-                    if constexpr (sizeof(A)==1) {
-                        if (p.mode==scaling::block128) z=sums[i][j][v];
-                        else z=z*p.sa[batch*p.ba+(p.mode==scaling::row ? r : 0)]*
-                                 p.sb[batch*p.bb+(p.mode==scaling::row ? c : 0)];
-                    }
-                    if (p.part) p.part[((part*p.batches+batch)*p.m+r)*p.n+c]=z;
-                    else result(p,batch*p.dy+r*p.n+c,z);
+                    float x=acc[i][j][v];
+                    acc[i][j][v]=p.mode==scaling::block128 ? sums[i][j][v] :
+                        x*scale[mi+16*i+dr(v)]*scale[M+ni+16*j+dc(v)];
                 }
     }
+    __syncthreads();
+    write(p,sm,batch,part,row+mi,col+ni,acc);
     return;
 }
 
-// Eight waves share an aligned 128 by 128 tile. Prefetch the next pair
-// of global packets before consuming the current LDS stage.
-template<narrow T>
-__global__ __launch_bounds__(512,1) void full_tiles(matrix p) {
-    constexpr int Side=128,H=4,LD=Side*16;
-    alignas(16) __shared__ unsigned sm[2*LD];
-    int wm=threadIdx.x/256,wn=threadIdx.x/64%4;
-    size_t row=blockIdx.y*Side,col=blockIdx.x*Side,batch=blockIdx.z;
-    strip<T> a,b;
-    a.init(static_cast<const T*>(p.a)+batch*p.da,row,p.m,p.k,p.outer_a);
-    b.init(static_cast<const T*>(p.b)+batch*p.db,col,p.n,p.k,p.outer_b);
-    auto left=static_cast<const T*>(a.base)+a.x*a.cols+a.y;
-    auto right=static_cast<const T*>(b.base)+b.x*b.cols+b.y;
-    size_t dl=32*(p.outer_a ? a.cols : 1);
-    size_t db=32*(p.outer_b ? b.cols : 1);
-    auto next=[](const T* ptr) {
-        packet v;
-        __builtin_memcpy(&v,__builtin_assume_aligned(ptr,16),16);
-        return v;
-    };
-    packet av=next(left),bv=next(right);
-    arch::f32x4 acc[H][2]{};
-    for (unsigned k=0;k<unsigned(p.k);k+=32) {
-        __syncthreads();
-        a.commit(sm,av);
-        b.commit(sm+LD,bv);
-        if (k+32<unsigned(p.k)) {
-            left+=dl;
-            right+=db;
-            av=next(left);
-            bv=next(right);
-        }
-        __syncthreads();
-#pragma unroll
-        for (int s=0;s<2;++s) {
-            pair l[H],r[2];
-#pragma unroll
-            for (int i=0;i<H;++i) l[i]=a.get(sm,wm*H*16+16*i,s);
-#pragma unroll
-            for (int i=0;i<2;++i) r[i]=b.get(sm+LD,wn*32+i*16,s);
-#pragma unroll
-            for (int i=0;i<H;++i)
-#pragma unroll
-                for (int j=0;j<2;++j)
-                    acc[i][j]=dot<T,T>(l[i],r[j],acc[i][j]);
-        }
-    }
-#pragma unroll
-    for (int i=0;i<H;++i)
-#pragma unroll
-        for (int j=0;j<2;++j)
-#pragma unroll
-            for (int h=0;h<4;++h) {
-                size_t r=row+wm*H*16+i*16+dr(h),c=col+wn*32+j*16+dc(h);
-                result(p,batch*p.dy+r*p.n+c,acc[i][j][h]);
-            }
-    return;
-}
-
-template<int=0> __global__ void join(matrix p,size_t rows) {
+template<int V> __global__ void join(matrix p,size_t rows) {
     size_t plane=size_t(p.m)*p.n;
-    for (size_t i=size_t(blockIdx.x)*256+threadIdx.x;i<rows;i+=gridDim.x*256) {
-        float v=0;
-        for (int j=0;j<p.splits;++j) v+=p.part[rows*j+i];
-        result(p,i/plane*p.dy+i%plane,v);
+    for (size_t i=(size_t(blockIdx.x)*256+threadIdx.x)*V;i<rows;i+=gridDim.x*256*V) {
+        vec<float,V> v{};
+        for (int j=0;j<p.splits;++j) {
+            auto w=load<float,V>(p.part+rows*j+i);
+#pragma unroll
+            for (int k=0;k<V;++k) v.v[k]+=w.v[k];
+        }
+        size_t out=p.batches==1 ? i : i/plane*p.dy+i%plane;
+        auto dst=static_cast<unsigned char*>(p.out);
+        if (p.fp32) store(reinterpret_cast<float*>(dst)+out,v);
+        else {
+            vec<unsigned short,V> w;
+#pragma unroll
+            for (int k=0;k<V;++k)
+                w.v[k]=p.fp16 ? __builtin_bit_cast(unsigned short,cast<half>(v.v[k])) :
+                                 __builtin_bit_cast(unsigned short,cast<bf16>(v.v[k]));
+            store(reinterpret_cast<unsigned short*>(dst)+out,w);
+        }
     }
     return;
 }
@@ -321,7 +433,6 @@ inline void product(view<A> av,view<B> bv,view<D> dv,order op,scales s,launch_co
     p.a=a.ptr; p.b=b.ptr; p.out=d.ptr;
     p.da=a.stride; p.db=b.stride; p.dy=d.stride;
     p.batches=count; p.m=m; p.n=n; p.k=k;
-    p.outer_a=ta; p.outer_b=nb;
     p.fp32=std::is_same_v<D,float>; p.fp16=std::is_same_v<D,half>;
     if constexpr (sizeof(A)==1) {
         dense({sa,sb});
@@ -346,44 +457,65 @@ inline void product(view<A> av,view<B> bv,view<D> dv,order op,scales s,launch_co
     ctx.validate({a,b,sa,sb},{d});
     int dev;
     HK_CHECK(hipGetDevice(&dev));
-    size_t tasks=size_t(count)*((m+63u)/64)*((n+63u)/64);
     size_t volume=size_t(count)*m*n;
-    if constexpr (sizeof(A)==2) {
-        // Keep small grids eligible for a deterministic split. A broadcast
-        // batch has zero stride and keeps its initial packet alignment.
-        if (!(m%128 || n%128 || k%32) && tasks/4>=size_t(units(dev)) &&
-            m/128<=65535 && n/128<=65535 && count<=65535 &&
-            !((uintptr_t(a.ptr)|uintptr_t(b.ptr))&15) &&
-            (count==1 || !((a.stride|b.stride)&7))) {
-            full_tiles<A><<<dim3(n/128,m/128,count),512,0,ctx.stream>>>(p);
-            HK_CHECK(hipGetLastError());
-            return;
+    unsigned cu=units(dev);
+    constexpr unsigned V=16/sizeof(A);
+    bool aligned=!(k%64 || (ta && m%V) || (nb && n%V)) &&
+        !((uintptr_t(a.ptr)|uintptr_t(b.ptr))&15) && (count==1 || !((a.stride|b.stride)%V));
+    auto submit=[&]<int M,int N,bool Aligned>() {
+        size_t tasks=size_t(count)*((m+M-1u)/M)*((n+N-1u)/N);
+        p.splits=1;
+        if (k>=1024 && tasks<cu && volume<=slot_bytes/8) {
+            hipStreamCaptureStatus state;
+            HK_CHECK(hipStreamIsCapturing(ctx.stream,&state));
+            if (state==hipStreamCaptureStatusNone)
+                p.splits=int(std::min({(size_t(cu)*2+tasks-1)/tasks,size_t(k/512),
+                                       slot_bytes/4/volume,size_t(32)}));
         }
-    }
-    p.splits=1;
-    if (k>=1024 && tasks<size_t(units(dev)) && volume<=slot_bytes/8) {
-        hipStreamCaptureStatus state;
-        HK_CHECK(hipStreamIsCapturing(ctx.stream,&state));
-        if (state==hipStreamCaptureStatusNone)
-            p.splits=int(std::min({(size_t(units(dev))*2+tasks-1)/tasks,size_t(k/512),
-                                   slot_bytes/4/volume,size_t(32)}));
-    }
-    split_lease lease(ctx.stream,p.splits>1 ? volume*p.splits*4 : slot_bytes+1);
-    p.part=lease.data();
-    if (!p.part) p.splits=1;
-    tasks*=p.splits;
-    unsigned gx=grid(tasks);
-    size_t outer=(tasks-1)/gx+1;
-    unsigned gy=grid(outer);
-    size_t gz=(outer-1)/gy+1;
-    require(gz<=65535,"grid exceeds device limits");
-    tiled<A,B><<<dim3(gx,gy,unsigned(gz)),256,0,ctx.stream>>>(p,tasks);
-    HK_CHECK(hipGetLastError());
-    if (p.part) {
-        join<><<<grid((volume+255)/256),256,0,ctx.stream>>>(p,volume);
+        split_lease lease(ctx.stream,p.splits>1 ? volume*p.splits*4 : slot_bytes+1);
+        p.part=lease.data();
+        if (!p.part) p.splits=1;
+        tasks*=p.splits;
+        unsigned gx=grid(tasks);
+        size_t outer=(tasks-1)/gx+1;
+        unsigned gy=grid(outer);
+        size_t gz=(outer-1)/gy+1;
+        require(gz<=65535,"grid exceeds device limits");
+        auto run=[&]<bool OA,bool OB>() {
+            constexpr int Threads=(M>=256 || (M==128 && N==128)) ? 512 : 256;
+            tiles<A,B,OA,OB,M,N,Aligned><<<dim3(gx,gy,unsigned(gz)),Threads,0,ctx.stream>>>(p,tasks);
+            return;
+        };
+        if (ta) {
+            if (nb) run.template operator()<true,true>();
+            else run.template operator()<true,false>();
+        } else {
+            if (nb) run.template operator()<false,true>();
+            else run.template operator()<false,false>();
+        }
         HK_CHECK(hipGetLastError());
-        lease.release();
-    }
+        if (p.part) {
+            bool pack=n%4==0 && !(uintptr_t(p.out)&(4*sizeof(D)-1)) && (count==1 || !(p.dy%4));
+            if (pack) join<4><<<grid((volume+1023)/1024),256,0,ctx.stream>>>(p,volume);
+            else join<1><<<grid((volume+255)/256),256,0,ctx.stream>>>(p,volume);
+            HK_CHECK(hipGetLastError());
+            lease.release();
+        }
+        return;
+    };
+    size_t large=size_t(count)*((m+127u)/128)*((n+127u)/128);
+    if (!aligned) submit.template operator()<64,64,false>();
+    else if (m>=96 && n>=96 && large>=cu) submit.template operator()<128,128,true>();
+    else if constexpr (sizeof(A)==2) {
+        if (m>=96 && n>=64 &&
+#ifdef KITTENS_GFX938
+            2*large>=cu*3/4
+#else
+            2*large>=cu && k>=256
+#endif
+        ) submit.template operator()<128,64,true>();
+        else submit.template operator()<64,64,true>();
+    } else submit.template operator()<64,64,true>();
     return;
 }
 } // namespace detail
