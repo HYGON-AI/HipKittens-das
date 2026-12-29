@@ -40,16 +40,16 @@ def relative(y, ref):
     return float((ref - y.float()).norm() / ref.norm().clamp_min(1e-8))
 
 
-def scores(t, e, k, dt, sigmoid, norm, off=17):
+def scores(t, e, k, dt, sigmoid, norm, off=17, biased=True):
     x = empty((t, e), dt, off)
     x.copy_(torch.randn_like(x.float()))
     x[0].zero_()
     i = empty((t, k), torch.int32, off)
     v = empty((t, k), F, off)
-    bias = (torch.arange(e, device="cuda") % 3).float() / 8 if sigmoid else None
+    bias = (torch.arange(e, device="cuda") % 3).float() / 8 if sigmoid and biased else None
     mode = "sigmoid" if sigmoid else "softmax"
     s = x.float().sigmoid() if sigmoid else x.float().softmax(-1)
-    h = s if bias is None else s + bias
+    h = x.float() if bias is None else s + bias
     want = h.argsort(dim=-1, descending=True, stable=True)[:, :k]
     w = s.gather(1, want)
     if norm:
@@ -190,7 +190,7 @@ def graph():
         g.replay()
         expect = torch.zeros_like(x, dtype=F)
         s = l.softmax(-1)
-        ix = s.argsort(dim=1, descending=True, stable=True)[:, :k]
+        ix = l.float().argsort(dim=1, descending=True, stable=True)[:, :k]
         assert torch.equal(ix, i.long())
         for a0 in range(e):
             y = (x.float() @ w[a0].float().T).to(BF)
@@ -213,6 +213,25 @@ def graph():
 
 
 def edges():
+    for dt in (F, HF, BF):
+        for e in (3, 13, 32, 37, 129, 273):
+            a = empty((4, e), dt, 17)
+            a.fill_(-torch.inf)
+            a[:3, :3] = torch.tensor([[20., 30., 25.], [0., -300., -200.], [-0., 0., -0.]],
+                                     device="cuda", dtype=dt)
+            expected = ints([[1, 2, 0], [0, 2, 1], [0, 1, 2], [0, 1, 2]])
+            ids, v = empty((4, 3), torch.int32, 17), empty((4, 3), F, 17)
+            for mode in ("sigmoid", "softmax"):
+                for norm in (True, False):
+                    moe.topk(a, ids, v, mode=mode, renormalize=norm)
+                    assert torch.equal(ids, expected), (dt, e, mode, norm, ids)
+                    assert torch.isfinite(v).all() and (v[3] == 0).all()
+                    assert torch.equal(v[1, 1:], torch.zeros_like(v[1, 1:]))
+                    assert (v[2] == v[2, 0]).all()
+                    if mode == "sigmoid":
+                        assert (v[0] == (1./3 if norm else 1.)).all()
+            for y in (a, ids, v):
+                sentinels(y)
     x = torch.tensor([[-90., -100., -200.]], device="cuda")
     i, v = empty((1, 3), torch.int32), empty((1, 3), F)
     moe.topk(x, i, v, mode="sigmoid")
@@ -256,9 +275,10 @@ def main():
     torch.set_float32_matmul_precision("highest")
     with torch.cuda.stream(torch.cuda.Stream()):
         for dt in (BF, HF, F):
-            for e, k in ((1, 1), (8, 2), (65, 65), (256, 8), (273, 7)):
+            for e, k in ((1, 1), (8, 2), (13, 7), (23, 21), (63, 8), (65, 65), (256, 8), (273, 7)):
                 for sigmoid in (False, True):
-                    scores(5, e, k, dt, sigmoid, k != 2)
+                    scores(17, e, k, dt, sigmoid, k != 2)
+                scores(19, e, k, dt, True, False, biased=False)
         del moe._handles
         scores(2, 7, 3, F, True, True)
         print("PASS routing and ties")
@@ -277,6 +297,9 @@ def main():
                             ([0, 130, 0, 0], 65, 256, 0),
                             ([0]*4, 1, 1, 17),
                             ([1], 1, 3, 17),
+                            ([0, 1, 0, 118], 136, 192, 0),
+                            ([1011, 0, 0, 1016], 640, 256, 0),
+                            ([0, 3, 28, 101], 144, 192, 17),
                         )):
                             out = dt if dt in (HF, BF) else (BF if j%2 else HF)
                             product(dt, out, mode, gate, lengths, n, k, off, col)

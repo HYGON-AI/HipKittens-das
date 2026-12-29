@@ -36,7 +36,7 @@ template<class T> void route() {
     buffer<T> a(vector<T>(2*259,one<T>()));
     buffer<int> ids(6);
     buffer<float> weights(6);
-    for (int e:{8,259}) {
+    for (int e:{8,13,19,35,127,259}) {
         topk(view<T>{a.ptr,{2,e}},{ids.ptr,{2,3}},{weights.ptr,{2,3}},
              {routing::softmax,true,3.f,{}});
         test::finish();
@@ -51,6 +51,44 @@ template<class T> void route() {
     test::finish();
     expect(ids.read()==vector<int>({6,0,1,6,0,1}));
     for (auto f:weights.read()) expect(std::abs(f-0.73105858f)<1.e-6f);
+    return;
+}
+
+void extrema() {
+    buffer<float> x(vector<float>{20,30,25,0,-300,-200,-0.f,0.f,-0.f,
+                                 -INFINITY,-INFINITY,-INFINITY});
+    buffer<float> weights(12);
+    buffer<int> ids(12);
+    for (auto mode:{routing::sigmoid,routing::softmax}) for (bool norm:{false,true}) {
+        topk(view<float>{x.ptr,{4,3}},{ids.ptr,{4,3}},{weights.ptr,{4,3}},{mode,norm,1.f,{}});
+        test::finish();
+        expect(ids.read()==vector<int>({1,2,0,0,2,1,0,1,2,0,1,2}));
+        auto v=weights.read();
+        expect(v[4]==0 && v[5]==0 && v[9]==0 && v[10]==0 && v[11]==0);
+        for (auto w:v) expect(std::isfinite(w));
+    }
+    return;
+}
+
+void ranks() {
+    for (int e:{64,129,512,513}) {
+        int m=4097;
+        vector<int> keys(m),prefix(e+1),ref(m,-1);
+        for (int i=0;i<m;++i) {
+            int id=keys[i]=i*71%(e+2)-1;
+            if (unsigned(id)<unsigned(e)) ++prefix[id+1];
+        }
+        for (int i=0;i<e;++i) prefix[i+1]+=prefix[i];
+        auto next=prefix;
+        for (int i=0;i<m;++i)
+            if (unsigned(keys[i])<unsigned(e)) ref[i]=next[keys[i]]++;
+        buffer<int> ids(keys),o(e+1),map(m);
+        buffer<int8> a(vector<int8>(m,1)),b(m);
+        permute(view<int8>{a.ptr,{m,1}},{ids.ptr,{m,1}},view<int8>{b.ptr,{m,1}},
+                {o.ptr,{e+1}},{map.ptr,{m,1}});
+        test::finish();
+        expect(o.read()==prefix && map.read()==ref);
+    }
     return;
 }
 
@@ -73,13 +111,13 @@ template<class T> void shuffle() {
 
 // Prefix replay with both empty and nonempty experts. The two weight
 // scale grids deliberately disagree across a non-aligned gate boundary.
-template<class T,class D> void product(bool gate,int pad,int m) {
-    const int k=pad ? 129 : 128,n=131,e=4,p=gate?2:1,kg=pad?2:1;
+template<class T,class D> void product(bool gate,int pad,int m,int n=131,bool tensor=false) {
+    const int k=pad ? 129 : 128,g=1+(n-1)/128,e=4,p=gate?2:1,kg=pad?2:1;
     const int used=m-3;
     buffer<T> a(vector<T>(m*k+pad,one<T>())),w(vector<T>(e*p*n*k+pad,one<T>()));
     buffer<D> y(vector<D>(m*n+2*pad,one<D>()));
-    vector<float> coeff(e*p*2*kg,1.f);
-    for (int i=0;i<e*p*2*kg;++i) coeff[i]=1+((i/kg)%4);
+    vector<float> coeff(e*p*g*kg,1.f);
+    for (int i=0;i<e*p*g*kg;++i) coeff[i]=1+((i/kg)%4);
     buffer<float> x(vector<float>(m*kg,1.f/128)),z(coeff);
     buffer<int> o(vector<int>{0,0,1,1,used});
     view<T> A{a.ptr+pad,{m,k}},W{w.ptr+pad,{e,p*n,k}};
@@ -88,8 +126,11 @@ template<class T,class D> void product(bool gate,int pad,int m) {
     auto launch=[&]() {
         if constexpr (sizeof(T)==2) grouped_gemm(A,W,O,Y,gate);
         else {
-            scales sc{{x.ptr,{kg,m}},{z.ptr,{e,p*2,kg}},scaling::block128,true};
-            if constexpr (std::is_same_v<T,int8>) grouped_gemm(A,W,O,Y,sc,gate);
+            scales sc{{x.ptr,{kg,m}},{z.ptr,{e,p*g,kg}},scaling::block128,true};
+            if constexpr (std::is_same_v<T,int8>) {
+                if (tensor) sc={{x.ptr,{1}},{z.ptr,{1}},scaling::tensor,false};
+                grouped_gemm(A,W,O,Y,sc,gate);
+            }
 #ifdef KITTENS_GFX938
             else grouped_gemm_fp8(A,W,O,Y,sc,gate);
 #endif
@@ -103,9 +144,9 @@ template<class T,class D> void product(bool gate,int pad,int m) {
         float ref=1.f;
         if (i>=pad && i<pad+used*n) {
             int row=(i-pad)/n,block=(i-pad)%n/128;
-            int base=((row ? 3 : 1)*p*2+block)*kg;
-            float q=sizeof(T)==2 ? float(k) : (k/128.f)*coeff[base];
-            float u=sizeof(T)==2 ? float(k) : gate ? (k/128.f)*coeff[base+2*kg] : 0.f;
+            int base=((row ? 3 : 1)*p*g+block)*kg;
+            float q=sizeof(T)==2 ? float(k) : (k/128.f)*coeff[tensor ? 0 : base];
+            float u=sizeof(T)==2 ? float(k) : gate ? (k/128.f)*coeff[tensor ? 0 : base+g*kg] : 0.f;
             ref=gate ? q/(1.f+std::exp(-q))*u : q;
         }
         float val=test::expand(out[i]);
@@ -125,12 +166,18 @@ template<class T,class D=T> void suite() {
         product<T,D>(gate,17,13);
         product<T,D>(gate,0,13);
         product<T,D>(gate,0,131);
+        for (int m:{133,2048}) {
+            int n=m<256 ? 136 : 640;
+            product<T,D>(gate,0,m,n);
+            if constexpr (std::is_same_v<T,int8>) product<T,D>(gate,0,m,n,true);
+        }
     }
     return;
 }
 } // namespace
 
 int main() {
+    extrema(); ranks();
     route<half>(); route<bf16>(); route<float>();
     shuffle<bf16>(); shuffle<half>();
     suite<bf16>(); suite<half>();
