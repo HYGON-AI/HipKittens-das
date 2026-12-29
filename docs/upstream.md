@@ -52,3 +52,7 @@ GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出�
 ## MoE 前向
 
 [设备端分段 GEMM](../kernels/hcu/moe/grouped.cuh)、[路由](../kernels/hcu/moe/routing.cuh)和[行重排](../kernels/hcu/moe/reorder.cuh)由本工程实现。沿用本仓已有 Wave64 片段和海光 MMAC 封装，未迁入上游 MoE 实现。两种架构均提供 BF16、FP16、W8A8 分段 GEMM 及 Gate/Up 融合，gfx938 另提供 OCP FP8 块缩放。单卡专家前缀和稳定行映射均在设备上生成。范围限于本地专家前向，不含跨卡通信和反向传播。用法见 [README](../README.md)，验证入口见 [C++](../kernels/hcu/moe/standalone.cpp) 和 [Python](../kernels/hcu/moe/test.py)。
+
+## 训练闭环
+
+[矩阵乘](../kernels/hcu/train/matrix.cuh)、[双视图量化](../kernels/hcu/train/fp8.cuh)、[门控](../kernels/hcu/train/activation.cuh) 与[交叉熵](../kernels/hcu/train/loss.cuh) 使用本工程的 Wave64 指令封装及布局。该模块由本工程独立实现。事件槽的所有权协议沿用 MLA 的设计，训练模块独立分配，争用时回退单核。[可微接口](../kernels/hcu/train/training.py) 组合本仓算子，[验证程序](../kernels/hcu/train/test.py) 使用 PyTorch 作为数值参考。范围限于一阶导数和单卡训练。
