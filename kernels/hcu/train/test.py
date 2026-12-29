@@ -18,7 +18,7 @@ def random(shape, dtype, pad=0):
 
 
 def relative(actual, expected):
-    return float((actual.double() - expected).norm() / expected.norm().clamp_min(1e-12))
+    return float((actual.detach().double() - expected.detach()).norm() / expected.detach().norm().clamp_min(1e-12))
 
 
 class Audit(TorchDispatchMode):
@@ -168,7 +168,28 @@ def activations(dtype):
                     assert relative(x[1:], y) < (.004 if dtype == bf else .001)
 
 
+def masked(dtype):
+    for n in (71, 128, 65536):
+        ids = torch.tensor([0, n-1, 1, -100], device=device)
+        for eps in (0., .125):
+            for z in (0., .25):
+                a = torch.full((4, n), -torch.inf, device=device, dtype=dtype)
+                a[:2, 0] = 2.
+                loss = torch.empty(4, device=device)
+                lse = torch.empty_like(loss)
+                C.cross_entropy(a, ids, loss, lse, -100, eps, z)
+                assert lse.tolist() == [2., 2., -torch.inf, -torch.inf]
+                assert loss.tolist() == [torch.inf if eps else 4*z, torch.inf, torch.inf, 0.]
+                C.cross_entropy_backward(torch.ones_like(loss), a, ids, lse, a, -100, eps, z)
+                ref = torch.zeros_like(a, dtype=torch.float32)
+                ref[:2, 0] = 1 + 4*z
+                ref[:3] -= eps/n
+                ref[torch.arange(3, device=device), ids[:3]] -= 1-eps
+                torch.testing.assert_close(a, ref.to(dtype), rtol=0, atol=0)
+
+
 def entropy(dtype):
+    masked(dtype)
     for n in (1, 71, 4096, 262144):
         for index in (torch.int32, torch.int64):
             ids = torch.tensor([0, n-1, -100, -5, n+4], device=device, dtype=index)

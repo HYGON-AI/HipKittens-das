@@ -66,8 +66,11 @@ void matrices(int m,int n,int k,int pad) {
     return;
 }
 
+template<class T> void masked(int n,options opt);
+
 template<class T>
 void loss_case(int n) {
+    for (float eps:{0.f,.125f}) masked<T>(n,{-100,eps,.25f});
     buffer<T> x(vector<T>(2*n,number<T>(0)));
     buffer<float> l(2),s(2),w(vector<float>{1,1}),value(1),div(1);
     buffer<int64_t> t(vector<int64_t>{n-1,-100});
@@ -81,6 +84,32 @@ void loss_case(int n) {
     auto b=x.read();
     expect(l.read()[1]==0 && std::abs(value.read()[0]-std::log(float(n)))<1.e-5f);
     expect(test::expand(b[n])==0 && test::expand(b[n-1])<0);
+    return;
+}
+
+template<class T>
+void masked(int n,options opt) {
+    vector<T> h(4*n,number<T>(-INFINITY));
+    h[0]=h[n]=number<T>(2);
+    buffer<T> x(h);
+    buffer<float> l(4),s(4),w(vector<float>(4,1));
+    buffer<int> t(vector<int>{0,n-1,1,-100});
+    view<T> a(x.ptr,{4,n});
+    view<int> ids(t.ptr,{4});
+    view<float> y(l.ptr,{4}),lse(s.ptr,{4}),grad(w.ptr,{4});
+    cross_entropy(a,ids,y,lse,opt);
+    cross_entropy_backward(grad,a,ids,lse,a,opt);
+    auto loss=l.read(),logs=s.read();
+    expect(logs[0]==2 && logs[1]==2 && logs[2]==-INFINITY && logs[3]==-INFINITY);
+    expect(loss[0]==(opt.smoothing ? INFINITY : 4*opt.z_loss));
+    expect(loss[1]==INFINITY && loss[2]==INFINITY && loss[3]==0);
+    auto dx=x.read();
+    for (int i=0;i<4*n;++i) {
+        float ref=i<2*n && i%n==0 ? 1+4*opt.z_loss : 0;
+        if (i<3*n) ref-=opt.smoothing/n;
+        if (!i || i==2*n-1 || i==2*n+1) ref-=1-opt.smoothing;
+        expect(std::abs(test::expand(dx[i])-ref)<.005f);
+    }
     return;
 }
 

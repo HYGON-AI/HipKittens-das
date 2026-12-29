@@ -35,6 +35,7 @@ __device__ inline float reduce(float x) {
 
 // An empty partial has weight zero, even when the other partial is empty.
 __device__ inline float shift(float m,float top) {
+    if (top==-INFINITY) return 0.f;
     return m==top ? 1.f : exp_negative(m-top);
 }
 
@@ -81,9 +82,12 @@ __global__ void online(const T* x,size_t pitch,labels ids,float* loss,float* lse
             float l=a+norm;
             if (!lane) {
                 lse[r]=l;
-                float base=(a-g)+norm;
-                if (eps!=0) base+=eps*(g-avg);
-                if (z!=0) base+=z*l*l;
+                float base=INFINITY;
+                if (a!=-INFINITY && g!=-INFINITY) {
+                    base=(a-g)+norm;
+                    if (eps!=0) base+=eps*(g-avg);
+                    if (z!=0) base+=z*l*l;
+                }
                 loss[r]=target<0 ? 0.f : base;
             }
         }
@@ -99,10 +103,10 @@ __global__ void derivative(const T* x,size_t pitch,labels ids,const float* grad,
         if (c>=unsigned(ids.vocab)) continue;
         int target=ids(r);
         auto v=load<T,V>(x+r*pitch+c);
-        float l=lse[r],g=grad[r],factor=z==0 ? 1.f : 1.f+2.f*z*l;
+        float l=lse[r],g=grad[r],factor=z==0 || l==-INFINITY ? 1.f : 1.f+2.f*z*l;
 #pragma unroll
         for (int j=0;j<V;++j) {
-            float prob=exp_negative(float(v.v[j])-l);
+            float prob=l==-INFINITY ? 0.f : exp_negative(float(v.v[j])-l);
             float y=factor*prob-eps/ids.vocab-(unsigned(target)==c+j ? 1.f-eps : 0.f);
             v.v[j]=cast<T>(target<0 ? 0.f : g*y);
         }
