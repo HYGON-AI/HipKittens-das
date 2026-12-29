@@ -48,3 +48,7 @@ GEMM 的独立程序和 Python 入口支持 BF16 或 FP16 同类型输入输出�
 ## 吸收式 MLA
 
 上游同一提交的 `analysis/mla_decode/plot.py` 收录 [ROCm/aiter #2039](https://github.com/ROCm/aiter/pull/2039) 的解码延迟表。这里只借用其批次与上下文维度作为问题定义参考。图中的设备和计时数据不能用于判断本工程的性能。[本地实现](../kernels/hcu/mla/kernel.cuh) 将 576 维的单头缓存同时用于分数和 512 维的值聚合，独立提供稠密、变长、分页及分页变长入口。[测试](../kernels/hcu/mla/test.py) 使用显式 FP32 参考，覆盖掩码、尾块、图捕获和 gfx938 的两种 OCP 编码。
+
+## MoE 前向
+
+[设备端分段 GEMM](../kernels/hcu/moe/grouped.cuh)、[路由](../kernels/hcu/moe/routing.cuh)和[行重排](../kernels/hcu/moe/reorder.cuh)由本工程实现。沿用本仓已有 Wave64 片段和海光 MMAC 封装，未迁入上游 MoE 实现。两种架构均提供 BF16、FP16、W8A8 分段 GEMM 及 Gate/Up 融合，gfx938 另提供 OCP FP8 块缩放。单卡专家前缀和稳定行映射均在设备上生成。范围限于本地专家前向，不含跨卡通信和反向传播。用法见 [README](../README.md)，验证入口见 [C++](../kernels/hcu/moe/standalone.cpp) 和 [Python](../kernels/hcu/moe/test.py)。

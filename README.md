@@ -3,7 +3,7 @@
 
 # HipKittens-das
 
-HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构均支持 INT8 GEMM 和动态量化。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。另提供单潜缓存吸收式 MLA 前向。
+HipKittens-das 是独立构建的海光 HIP C++20 头文件库，沿用 HipKittens 的 tile 编程接口。当前提供 wave64 上的 BF16 和 FP16 GEMM，计算 `C = A @ Bt.T`，用 FP32 累加并按输入类型写回。支持任意合法正维度，无需调用方补齐尾块。`gfx938` 另支持 OCP FP8/BF8 缩放 GEMM。两种架构均支持 INT8 GEMM 和动态量化。两种架构都提供 RoPE、Softmax、RMSNorm、LayerNorm 和注意力前向算子。五类算子均提供 BF16 与 FP16 训练反向。另提供单潜缓存吸收式 MLA 前向以及 MoE 路由、重排和分段 GEMM。
 
 | 目标 | 设备 | 累加与转换 |
 | --- | --- | --- |
@@ -388,6 +388,49 @@ Python 的 `dispatch_mla` 和 C++ 的 `hk_mla::launch` 均以 `q, kv, out` 开�
 - 可选关键字包括 `softmax_scale`（别名 `scale`，默认 1/24，须有限）、`causal`、`window_left`、`window_right`、`lse`。稠密位置中心为查询下标加 `causal_offset`（默认 0），其他模式按实际段长加 `nk - nq`。窗口两端均含边界，负半径表示无界，因果模式将右半径设为 0。LSE 使用自然对数和 FP32，稠密查询为 [B,H,Nq] 或 [B,H,1,Nq]，变长查询为 [H,Tq]。空 KV 或全掩码行写零，LSE 写负无穷。
 - C++ 用 `hk_mla::view<T>{ptr,{...}}` 传入形状，页表可另传行步长（元素数）。末尾可传 `hk_mla::options`，包括流、缩放和掩码。Python 写入预分配输出并使用当前流。长上下文可按片序归并 FP32 结果与 LSE，分片数受单槽 16 MiB 限制。图捕获时只发射一个核，浮点归约顺序变化可能影响末位。
 - 仅 gfx938 提供 [OCP FP8](kernels/hcu/mla/fp8.cuh)，在上述名称末尾再加 `_fp8`。KV 支持 E4M3FN 和 E5M2，拒绝 FNUZ。Python 用 FP32 设备张量 `kv_scale` [1] 乘键，`v_scale` [1] 乘值，后者默认复用前者。BF16 或 FP16 查询省略 `q_scale`，两种 FP8 查询须传 `q_scale` [1] 或 [H]。BF16 和 FP16 输出省略 `out_scale`，E4M3FN 输出须传 [1] 或 [H]，先除以比例再饱和编码。对齐的分块路径在写入 LDS 时展开 FP8，点积使用查询类型（FP8 查询展开为 FP16）。FP8 输出和仅满足 8 字节对齐的 FP8 查询矩阵路径保留原生 FP8 点积。调用方保证比例为正且有限，输入及缩放后的分数可用有限值表示。C++ 在选项之前传 `hk_mla::scales{kv,q,v,out}`，省略项用空视图。
+
+## MoE 路由与分段 GEMM
+
+`make standalone` 构建 `moe`，`make python` 构建 `tk_moe.so`。两个入口均在当前设备上异步执行，调用方预分配互不重叠的输出。以下示例依次执行路由、按专家重排、融合 Gate/Up、下投影和加权归并。
+
+```python
+import torch
+import tk_moe as moe
+
+T, D, N, E, K = 32, 256, 131, 8, 2
+M = T*K + 7
+def buf(*shape, dt=torch.bfloat16):
+    return torch.empty(shape, dtype=dt, device="cuda")
+
+x = buf(T, D).normal_()
+logits = buf(T, E, dt=torch.float32).normal_()
+w1 = buf(E, 2*N, D).normal_(std=0.05)
+w2 = buf(E, D, N).normal_(std=0.05)
+ids, weights = buf(T, K, dt=torch.int32), buf(T, K, dt=torch.float32)
+offsets, rows = buf(E+1, dt=torch.int32), buf(T, K, dt=torch.int32)
+a, mid, z, y = buf(M, D), buf(M, N), buf(M, D), buf(T, D)
+moe.topk(logits, ids, weights, renormalize=True)
+moe.permute(x, ids, a, offsets, rows)
+moe.grouped_gemm(a, w1, offsets, mid, swiglu=True)
+moe.grouped_gemm(mid, w2, offsets, z)
+moe.unpermute(z, rows, weights, y)
+```
+
+- `topk` 接受有限的 BF16、FP16、FP32 分数，输出 INT32 编号和 FP32 权重。路由数由输出宽度确定，范围为 1 到 E。默认 `mode="softmax"`。用 `mode="sigmoid"` 可另传有限的 FP32 `bias[E]`，仅用于选择。分数相同优先小编号。`renormalize=False` 保留原权重，开启后除以所选权重之和，和为零时返回零。最后乘有限的 `routed_scaling_factor`，默认 1。
+- `permute` 按展平的 token、路由顺序稳定排列各专家行，支持 BF16、FP16、INT8 及 gfx938 的 OCP FP8。越界专家不占行，对应 `rows=-1`。预留容量至少为 T×K。字节格式保留原始位，逐行比例需按同一映射排列。`unpermute` 支持 BF16 和 FP16，按路由下标从小到大用 FP32 累加，仅最后转换一次。跳过负数及超出容量的行号。
+- `grouped_gemm` 处理连续的 `A[M,D]`、`W[E,P*N,D]`，输出 `[M,N]`。设备端 INT32 前缀 `offsets[E+1]` 须从 0 起非递减，终值至多 M，允许全部专家为空。仅写入前缀覆盖的行。单次发射不回读前缀，捕获图可更换同一缓冲区的分段。普通乘法 P=1，按专家计算 `A @ W.T`。启用 `swiglu=True` 后 P=2，权重前 N 行为 Gate，后 N 行为 Up，反量化后计算 `silu(Gate)*Up`，两半分别从第一个权重块开始。
+- BF16 或 FP16 的 A、W、输出同型，使用 FP32 累加，默认 `mode="none"`。INT8 及 gfx938 的 OCP E4M3FN、E5M2 要求 A 与 W 同型，输出可选 BF16 或 FP16。拒绝 FNUZ。量化输入须传 FP32 乘法因子 `scale_a`、`scale_b`。令 `G=ceil(D/128)`，`L=ceil(N/128)`。
+
+| mode | 输入 | scale_a | scale_b |
+| --- | --- | --- | --- |
+| T | INT8 | [1] | [1] 或 [E] |
+| R | INT8 | [M] | [E,P*N] |
+| B128 | INT8 或 OCP FP8 | [M,G] | [E,P*L,G] |
+| G128 | INT8 | [M,G] | [E,P*N,G] |
+
+T、R 在全长 INT32 累加后转 FP32 并依次乘两个比例，溢出遵循二补码回绕。分组模式每 128 列先算局部点积，再按组顺序用 FP32 乘加。融合时分组权重比例也可传 `[E,2,L,G]` 或 `[E,2,N,G]`。Python 激活分组比例支持连续布局和逻辑 `[M,G]` 步长 `(1,M)`。其余张量均连续，各维为正数。
+
+纯 HIP 接口在 [kernel.cuh](kernels/hcu/moe/kernel.cuh) 的 `hk_moe` 命名空间，使用 `view<T>{ptr,{...}}`。函数名和主张量顺序同 Python，路由参数用 `router`，缩放参数用 `scales`，列主序传物理 `[G,M]` 和 `column_a=true`，末尾可传 `hipStream_t`。gfx938 的 OCP 接口另见 [grouped_gemm_fp8](kernels/hcu/moe/fp8.cuh)。参考 [C++ 示例](kernels/hcu/moe/standalone.cpp)及[边界测试](kernels/hcu/moe/test.py)。
 
 ## 上游来源
 本项目选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens.git) 的接口和算子示例，遵循 [MIT 许可证](LICENSE)。
