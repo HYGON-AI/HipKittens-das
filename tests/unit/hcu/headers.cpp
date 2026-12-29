@@ -2,6 +2,108 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#include "kernels/hcu/train/kernel.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_TRAIN_HEADER)
+#include "kernels/hcu/train/fp8.cuh"
+#endif
+namespace hk_train {
+static_assert(requires(view<kittens::bf16> x,view<int64_t> t,view<float> f) {
+    gemm(x,x,f,order::tn);
+    glu(x,x,x,activation::gelu);
+    glu_backward(x,x,x,x,x,activation::silu);
+    cross_entropy(x,t,f,f);
+    cross_entropy_backward(f,x,t,f,x);
+});
+#ifdef BAD_TRAIN_MIX
+void invalid(view<kittens::bf16> x,view<kittens::half> y) { gemm(x,y,x); }
+#elif defined(BAD_TRAIN_INDEX)
+void invalid(view<kittens::half> x,view<float> t) { cross_entropy(x,t,t,t); }
+#elif defined(BAD_TRAIN_GLU)
+void invalid(view<float> x) { glu(x,x,x,activation::silu); }
+#elif defined(KITTENS_GFX938)
+static_assert(requires(view<kittens::bf8> a,view<kittens::fp8e4m3> b,view<kittens::half> y,view<float> s) {
+    gemm_fp8(a,b,y,order::nt,{s,s});
+    quantize_transpose_fp8(y,b,b,s,s);
+});
+#ifdef BAD_TRAIN_FP8
+void invalid(view<kittens::bf8> x,view<float> y) { gemm_fp8(x,y,y,order::nn,{}); }
+#endif
+#endif
+} // namespace hk_train
+#include "kernels/hcu/moe/kernel.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_MOE_HEADER)
+#include "kernels/hcu/moe/fp8.cuh"
+#endif
+namespace hk_moe {
+static_assert(detail::tile_bound(16,256,64)==16 && detail::tile_bound(224,32,64)==35);
+static_assert(requires(view<kittens::bf16> a,view<kittens::int8> q,view<int> ids,view<float> w,scales s) {
+    grouped_gemm(a,a,ids,a);
+    grouped_gemm(q,q,ids,a,s,true);
+    topk(a,ids,w);
+    permute(q,ids,q,ids,ids);
+    unpermute(a,ids,w,a);
+});
+#ifdef BAD_MOE_MIX
+void invalid(view<kittens::bf16> x,view<kittens::half> y,view<int> o) { grouped_gemm(x,y,o,x); }
+#elif defined(BAD_MOE_SCORE)
+void invalid(view<kittens::int8> x,view<int> i,view<float> w) { topk(x,i,w); }
+#elif defined(BAD_MOE_OUT)
+void invalid(view<int> x,view<float> w) { unpermute(x,x,w,x); }
+#elif defined(KITTENS_GFX938)
+static_assert(requires(view<kittens::bf8> x,view<kittens::half> y,view<int> o,scales s) {
+    grouped_gemm_fp8(x,x,o,y,s,true);
+});
+#ifdef BAD_MOE_FP8
+void invalid(view<kittens::bf8> x,view<int> o,scales s) { grouped_gemm_fp8(x,x,o,x,s); }
+#endif
+#endif
+} // namespace hk_moe
+#include "kernels/hcu/mla/kernel.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_MLA_HEADER)
+#include "kernels/hcu/mla/fp8.cuh"
+#endif
+namespace hk_mla {
+static_assert(requires(view<kittens::bf16> x,view<int> t,options o) {
+    launch(x,x,x,o);
+    launch_varlen(x,x,x,t,t,1,1);
+    launch_paged(x,x,x,t,t,1);
+    launch_paged_varlen(x,x,x,t,t,t,1,1);
+});
+#ifdef BAD_MLA_MIX
+void invalid(view<kittens::bf16> x,view<kittens::half> y) { launch(x,x,y); }
+#elif defined(BAD_MLA_TYPE)
+void invalid(view<float> x) { launch(x,x,x); }
+#elif defined(KITTENS_GFX938)
+static_assert(requires(view<kittens::fp8e4m3> x,view<kittens::bf8> y,view<int> t,
+                       view<kittens::half> z,scales s) {
+    launch_fp8(x,y,z,s);
+    launch_varlen_fp8(z,y,x,t,t,1,1,s);
+    launch_paged_fp8(y,x,x,t,t,1,s);
+    launch_paged_varlen_fp8(z,x,z,t,t,t,1,1,s);
+});
+#ifdef BAD_MLA_FP8_OUT
+void invalid(view<kittens::bf8> x,scales s) { launch_fp8(x,x,x,s); }
+#endif
+#endif
+} // namespace hk_mla
+#include "kernels/hcu/gemm/int8fp32/kernel.cuh"
+#include "kernels/hcu/gemm/int8fp32/quant.cuh"
+
+namespace hk_int8 {
+static_assert(requires(matrix<int8> x, matrix<bf16> b, matrix<int32> z, matrix<float> s) {
+    launch(x,x,z);
+    launch(x,x,b,s,s);
+    launch(x,x,s,s,s,group_k::k128_col_a);
+    dynamic_quant(b,x,s);
+});
+#ifdef BAD_SCALED_INT32
+void invalid(matrix<int8> x, matrix<int32> z, matrix<float> s) { launch(x,x,z,s,s); }
+#elif defined(BAD_RAW_FLOAT)
+void invalid(matrix<int8> x, matrix<float> z) { launch(x,x,z); }
+#elif defined(BAD_QUANT_FP8)
+void invalid(matrix<bf16> x, matrix<float> s, matrix<kittens::fp8e4m3> z) { dynamic_quant(x,z,s); }
+#endif
+} // namespace hk_int8
 #include "kernels/hcu/rotary/kernel.cuh"
 #include "kernels/hcu/softmax/kernel.cuh"
 #include "kernels/hcu/layernorm/kernel.cuh"
@@ -101,6 +203,9 @@ void smoke_gemm(hk_gemm::matrix a, hk_gemm::matrix b, hk_gemm::matrix c,
 }
 
 using namespace kittens;
+static_assert(sizeof(rt_int8<16,32>)==8 && sizeof(rt_uint8<32,16,col_l>)==8);
+static_assert(sizeof(rt_int32<16,16,col_l>)==16 && sizeof(st<int8,64,64>)==4096);
+static_assert(sizeof(rv<uint8,16,align_l>)==4 && sizeof(sv<int32,16>)==64);
 using view = gl<bf16,-1,-1,-1,-1>;
 using half_view = gl<half,-1,-1,-1,-1>;
 static_assert(std::is_same_v<rt_hf<16,16>::dtype,half_2>);
@@ -119,7 +224,28 @@ __global__ void smoke_half(half_view a, half_view bt, half_view out) {
 __global__ void smoke(view a, view bt, view out) {
     (void)a; (void)bt; (void)out; // Negative branches use only a subset.
 #if defined(BAD_TYPE)
-    rt<int,16,16,row_l> invalid;
+    rt<double,16,16,row_l> invalid;
+    (void)invalid;
+#elif defined(BAD_BYTE_ROW)
+    rt_int8<16,16> invalid;
+    (void)invalid;
+#elif defined(BAD_BYTE_COL)
+    rt_uint8<16,32,col_l> invalid;
+    (void)invalid;
+#elif defined(BAD_BYTE_SIGN)
+    rt_int32<16,16,col_l> d{};
+    mma_ABt(d,rt_int8<16,32>{},rt_uint8<16,32>{},d);
+#elif defined(BAD_BYTE_ACC)
+    rt_fl<16,16,col_l> d{};
+    mma_ABt(d,rt_int8<16,32>{},rt_int8<16,32>{},d);
+#elif defined(BAD_INTEGER_STORE)
+    rt_int32<16,16,detail::mmac_native_l> d{};
+    store(out,d,{0,0});
+#elif defined(BAD_INTEGER_MMA)
+    rt_int32<16,16,detail::mmac_native_l> d{};
+    mma_ABt(d,rt_int8<16,32>{},rt_int8<16,32>{},d);
+#elif defined(BAD_BYTE_NATIVE)
+    rt_int8<16,32,detail::mmac_native_l> invalid;
     (void)invalid;
 #elif defined(BAD_NATIVE_STORE)
     rt_fl<16,16,detail::mmac_native_l> x;

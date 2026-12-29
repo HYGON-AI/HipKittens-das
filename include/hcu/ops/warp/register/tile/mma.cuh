@@ -3,6 +3,7 @@
 
 #pragma once
 #include "../../../../types/register/rt.cuh"
+#include "../../../../arch/integer.cuh"
 
 namespace kittens {
 namespace detail {
@@ -241,6 +242,122 @@ requires detail::mma_inputs<A,B,M,N,col_l,row_l>
 __device__ inline void mma_AtBt(rt_fl<M,N,col_l>& d, const A& a, const B& b,
                               const rt_fl<M,N,col_l>& c) {
     detail::matrix_multiply(d,a,b,c);
+    return;
+}
+
+namespace detail {
+#ifdef KITTENS_GFX936
+// Keep all 32 bits of the accumulator throughout the four XOR passes.
+template<int M, int N, class To, class From>
+__device__ inline void convert_layout(rt_int32<M,N,To>& dst, const rt_int32<M,N,From>& src) {
+    constexpr bool to_col = std::is_same_v<To,col_l> && std::is_same_v<From,mmac_native_l>;
+    static_assert(to_col || (std::is_same_v<To,mmac_native_l> && std::is_same_v<From,col_l>));
+    const int lane = laneid();
+    const int d0 = lane & 3, d1 = (lane >> 2) & 3, d2 = lane >> 4;
+    const int in = to_col ? d0 : d1;
+    const int out = to_col ? d1 : d0;
+#pragma unroll
+    for (int i=0; i<M/16; ++i)
+#pragma unroll
+        for (int j=0; j<N/16; ++j) {
+            const auto& f0 = src.tiles[i][j];
+            const int x0 = f0.slot(0), x1 = f0.slot(1), x2 = f0.slot(2), x3 = f0.slot(3);
+            const int a0 = (in & 1) ? x1 : x0;
+            const int a1 = (in & 1) ? x0 : x1;
+            const int a2 = (in & 1) ? x3 : x2;
+            const int a3 = (in & 1) ? x2 : x3;
+            auto peer = [&](int v, int p) {
+                const int from = to_col ? (d0<<4) | (d2<<2) | (d1^p)
+                                        : (d1<<4) | ((d0^p)<<2) | d2;
+                return __shfl(v,from,64);
+            };
+            const int b0 = peer((in & 2) ? a2 : a0,0);
+            const int b1 = peer((in & 2) ? a3 : a1,1);
+            const int b2 = peer((in & 2) ? a0 : a2,2);
+            const int b3 = peer((in & 2) ? a1 : a3,3);
+            const int c0 = (out & 2) ? b2 : b0;
+            const int c1 = (out & 2) ? b3 : b1;
+            const int c2 = (out & 2) ? b0 : b2;
+            const int c3 = (out & 2) ? b1 : b3;
+            auto& result = dst.tiles[i][j];
+            result.slot(0) = (out & 1) ? c1 : c0;
+            result.slot(1) = (out & 1) ? c0 : c1;
+            result.slot(2) = (out & 1) ? c3 : c2;
+            result.slot(3) = (out & 1) ? c2 : c3;
+        }
+    return;
+}
+#endif
+
+template<class A, class B, int M, int N, class LA, class LB>
+concept integer_inputs = integer_byte<typename A::T> && std::is_same_v<typename A::T,typename B::T> &&
+    std::is_same_v<typename A::layout,LA> && std::is_same_v<typename B::layout,LB> &&
+    (row_operand<A> ? A::rows : A::cols)==M && (row_operand<B> ? B::rows : B::cols)==N &&
+    inner_dim<A> == inner_dim<B> && inner_dim<A>%32==0;
+
+template<int M, int N, class A, class B>
+__device__ inline void integer_accumulate(rt_int32<M,N,acc_layout>& d, const A& a, const B& b,
+                                          const rt_int32<M,N,acc_layout>& c) {
+#pragma unroll
+    for (int i=0; i<M/16; ++i)
+#pragma unroll
+        for (int j=0; j<N/16; ++j) {
+            auto v = std::bit_cast<arch::accum_quad>(c.tiles[i][j].data);
+#pragma unroll
+            for (int k=0; k<inner_dim<A>/32; ++k)
+                v = arch::mmac_integer<typename A::T>(
+                    std::bit_cast<arch::byte_pair>(operand(a,i,k).data),
+                    std::bit_cast<arch::byte_pair>(operand(b,j,k).data),v);
+            d.tiles[i][j].data[0] = {v[0],v[1]};
+            d.tiles[i][j].data[1] = {v[2],v[3]};
+        }
+    return;
+}
+
+template<int M, int N, class A, class B>
+__device__ inline void integer_product(rt_int32<M,N,col_l>& d, const A& a, const B& b,
+                                       const rt_int32<M,N,col_l>& c) {
+#ifdef KITTENS_GFX936
+    rt_int32<M,N,mmac_native_l> x;
+    convert_layout(x,c);
+    integer_accumulate(x,a,b,x);
+    convert_layout(d,x);
+#else
+    integer_accumulate(d,a,b,c);
+#endif
+    return;
+}
+} // namespace detail
+
+template<int M, int N, class A, class B>
+requires detail::integer_inputs<A,B,M,N,row_l,col_l>
+__device__ inline void mma_AB(rt_int32<M,N,col_l>& d, const A& a, const B& b,
+                              const rt_int32<M,N,col_l>& c) {
+    detail::integer_product(d,a,b,c);
+    return;
+}
+
+template<int M, int N, class A, class B>
+requires detail::integer_inputs<A,B,M,N,row_l,row_l>
+__device__ inline void mma_ABt(rt_int32<M,N,col_l>& d, const A& a, const B& b,
+                              const rt_int32<M,N,col_l>& c) {
+    detail::integer_product(d,a,b,c);
+    return;
+}
+
+template<int M, int N, class A, class B>
+requires detail::integer_inputs<A,B,M,N,col_l,col_l>
+__device__ inline void mma_AtB(rt_int32<M,N,col_l>& d, const A& a, const B& b,
+                              const rt_int32<M,N,col_l>& c) {
+    detail::integer_product(d,a,b,c);
+    return;
+}
+
+template<int M, int N, class A, class B>
+requires detail::integer_inputs<A,B,M,N,col_l,row_l>
+__device__ inline void mma_AtBt(rt_int32<M,N,col_l>& d, const A& a, const B& b,
+                              const rt_int32<M,N,col_l>& c) {
+    detail::integer_product(d,a,b,c);
     return;
 }
 } // namespace kittens

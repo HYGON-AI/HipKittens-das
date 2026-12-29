@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+#include "kernel.cuh"
+#ifdef KITTENS_GFX938
+#include "fp8.cuh"
+#endif
+#include "pyutils/pyutils.cuh"
+
+namespace py=pybind11;
+namespace {
+using namespace hk_mla;
+using obj=py::object;
+using detail::require;
+using detail::topology;
+
+struct Handles {
+    py::module_ torch=py::module_::import("torch");
+    obj tensor=torch.attr("Tensor"),strided=torch.attr("strided");
+    obj bf=torch.attr("bfloat16"),fp=torch.attr("float16");
+    obj f32=torch.attr("float32"),i32=torch.attr("int32");
+#ifdef KITTENS_GFX938
+    obj e4=torch.attr("float8_e4m3fn"),e5=torch.attr("float8_e5m2");
+#endif
+};
+using cache=std::optional<Handles>;
+const Handles& handles(const py::capsule& owner) {
+    auto& h=*owner.get_pointer<cache>();
+    if (!h) {
+        Handles x;
+        if (!h) h.emplace(std::move(x));
+    }
+    return *h;
+}
+
+struct batch {
+    const Handles& h;
+    int device=-1;
+
+    template<class T> view<T> tensor(const obj& x,const obj& dtype,bool table=false) {
+        require(py::isinstance(x,h.tensor) && x.attr("is_cuda").cast<bool>() &&
+                x.attr("layout").ptr()==h.strided.ptr() && !x.attr("is_neg")().cast<bool>() &&
+                x.attr("dtype").ptr()==dtype.ptr(),"expected a strided GPU tensor with the required dtype");
+        int id=x.attr("device").attr("index").cast<int>();
+        if (device<0) device=id;
+        require(device==id,"all tensors must share a device");
+        py::tuple shape=x.attr("shape");
+        require(shape.size()>=1 && shape.size()<=4,"expected rank 1 to 4");
+        int64_t dims[4],pitch=0;
+        for (size_t i=0;i<shape.size();++i) dims[i]=shape[i].cast<int64_t>();
+        if (table) {
+            require(shape.size()==2 && x.attr("stride")(1).cast<int64_t>()==1,
+                    "expected page table with contiguous columns");
+            pitch=x.attr("stride")(0).cast<int64_t>();
+            require(pitch>=dims[1],"page table rows overlap");
+        } else require(x.attr("is_contiguous")().cast<bool>(),"expected contiguous input or output");
+        auto ptr=reinterpret_cast<T*>(x.attr("data_ptr")().cast<uintptr_t>());
+        return {ptr,std::span<const int64_t>(dims,shape.size()),pitch};
+    }
+    detail::storage data(const obj& x,int& f) {
+        require(py::isinstance(x,h.tensor),"expected a tensor");
+        obj t=x.attr("dtype");
+        if (t.is(h.bf)) { f=0; return tensor<kittens::bf16>(x,t).get(); }
+        if (t.is(h.fp)) { f=1; return tensor<kittens::half>(x,t).get(); }
+#ifdef KITTENS_GFX938
+        if (t.is(h.e4)) { f=2; return tensor<kittens::fp8e4m3>(x,t).get(); }
+        if (t.is(h.e5)) { f=3; return tensor<kittens::fp8e5m2>(x,t).get(); }
+#endif
+        throw py::value_error("unsupported MLA dtype");
+    }
+};
+
+void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv,const obj& out,
+              const py::args& args,py::kwargs kw) {
+#ifndef KITTENS_GFX938
+    require(!fp8,"OCP FP8 MLA requires gfx938");
+#endif
+    batch x{h};
+    int fq,fk,fo;
+    auto a=x.data(q,fq),b=x.data(kv,fk),c=x.data(out,fo);
+    require(fp8 ? fk>=2 && fo<=2 : fq<2 && fq==fk && fq==fo,"invalid MLA type combination");
+    size_t i=0,used=0;
+    auto get=[&](const char* key,bool positional=false) -> obj {
+        if (positional && i<args.size()) return args[i++];
+        if (kw.contains(key)) { ++used; return kw[key]; }
+        if (positional) throw py::value_error(std::string("missing ")+key);
+        return py::none();
+    };
+    auto integer=[&](const char* key,bool required=false,int fallback=-1) {
+        obj v=get(key,required);
+        if (!required && v.is_none()) return fallback;
+        require(PyLong_CheckExact(v.ptr()),"expected integer bound");
+        auto n=v.cast<int64_t>();
+        require(n>=INT_MIN && n<=INT_MAX,"bound out of range");
+        return int(n);
+    };
+    auto floats=[&](const char* key) {
+        obj v=get(key);
+        return v.is_none() ? view<float>{} : x.tensor<float>(v,h.f32);
+    };
+    detail::index idx{mode};
+    bool packed=mode==topology::packed || mode==topology::paged_packed;
+    bool paged=mode==topology::paged || mode==topology::paged_packed;
+    if (packed) idx.cq=x.tensor<int>(get("cu_seqlens_q",true),h.i32);
+    if (mode==topology::packed) idx.ck=x.tensor<int>(get("cu_seqlens_k",true),h.i32);
+    if (paged) {
+        idx.table=x.tensor<int>(get("block_table",true),h.i32,true);
+        idx.length=x.tensor<int>(get("seqlens_k",true),h.i32);
+    }
+    if (packed) idx.max_q=integer("max_seqlen_q",true);
+    if (packed || paged) idx.max_k=integer("max_seqlen_k",true);
+    options opt{};
+    if (obj v=get("causal");!v.is_none()) {
+        require(PyBool_Check(v.ptr()),"causal must be bool");
+        opt.causal=v.cast<bool>();
+    }
+    if (mode==topology::dense) {
+        if (obj v=get("causal_offset");!v.is_none()) {
+            require(PyLong_CheckExact(v.ptr()),"expected integer causal_offset");
+            opt.causal_offset=v.cast<int64_t>();
+        }
+    }
+    opt.window_left=integer("window_left");
+    opt.window_right=integer("window_right");
+    if (obj v=get(kw.contains("softmax_scale") ? "softmax_scale" : "scale");!v.is_none()) {
+        require(PyFloat_Check(v.ptr()) || PyLong_CheckExact(v.ptr()),"expected numeric scale");
+        opt.scale=v.cast<float>();
+    }
+    opt.lse=floats("lse");
+    scales sc{};
+    if (fp8) sc={floats("kv_scale"),floats("q_scale"),floats("v_scale"),floats("out_scale")};
+    require(i==args.size() && used==kw.size(),"unexpected or duplicate MLA arguments");
+    kittens::py::scoped_device guard(x.device);
+    opt.stream=kittens::py::current_stream(h.torch,q);
+    {
+        py::gil_scoped_release release;
+        detail::execute(a,b,c,fq,fk,fo,idx,opt,sc);
+    }
+    guard.restore();
+    return;
+}
+} // namespace
+
+PYBIND11_MODULE(tk_mla,m) {
+    py::capsule owner(new cache,[](void* ptr) { delete static_cast<cache*>(ptr); return; });
+    m.add_object("_handles",owner);
+    const char* names[]={"","_varlen","_paged","_paged_varlen"};
+    for (int j=0;j<4;++j) for (bool fp8:{false,true}) {
+        auto name=std::string("dispatch_mla")+names[j]+(fp8 ? "_fp8" : "");
+        m.def(name.c_str(),[owner,j,fp8](const obj& q,const obj& kv,const obj& out,
+                                       const py::args& args,py::kwargs kw) {
+            dispatch(handles(owner),topology(j),fp8,q,kv,out,args,kw);
+            return;
+        },py::arg("q"),py::arg("kv"),py::arg("out"));
+    }
+    return;
+}

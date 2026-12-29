@@ -29,6 +29,21 @@ __device__ inline int warpid() { return threadIdx.x / WARP_THREADS; }
 template<class T> concept fp8_value = false;
 #endif
 
+using int8 = int8_t;
+using uint8 = uint8_t;
+using int32 = int32_t;
+using int32_2 = int2;
+template<class T> concept integer_byte = std::is_same_v<T,int8> || std::is_same_v<T,uint8>;
+template<class T> concept byte_value = integer_byte<T> || fp8_value<T>;
+template<class T> concept integer_value = integer_byte<T> || std::is_same_v<T,int32>;
+template<integer_byte T> struct alignas(2) integer_pair { T x,y; };
+template<integer_byte T> struct alignas(4) integer_quad { T values[4]; };
+using int8_2 = integer_pair<int8>;
+using int8_4 = integer_quad<int8>;
+using uint8_2 = integer_pair<uint8>;
+using uint8_4 = integer_quad<uint8>;
+static_assert(sizeof(int32)==4 && int8(-1)<0 && !fp8_value<int8> && !fp8_value<uint8>);
+
 namespace base_types {
 template<class D, class S> struct convertor;
 template<class T> struct convertor<T, T> {
@@ -102,6 +117,33 @@ requires ((fp8_value<D> && (std::is_same_v<S,half> || std::is_same_v<S,bf16>)) |
 struct convertor<D,S> : via_fp32<D,S,float> {};
 #endif
 
+// Convert via FP32 with saturation and ties to even. Same-type copies preserve bits.
+template<class D, class S>
+requires (!std::is_same_v<D,S> && (integer_value<D> || integer_value<S>) &&
+          (integer_value<D> || fp8_value<D> || std::is_same_v<D,float> ||
+           std::is_same_v<D,half> || std::is_same_v<D,bf16>) &&
+          (integer_value<S> || fp8_value<S> || std::is_same_v<S,float> ||
+           std::is_same_v<S,half> || std::is_same_v<S,bf16>))
+struct convertor<D,S> {
+    __host__ __device__ static D convert(S x) {
+        float f;
+        if constexpr (integer_value<S>) f = float(x);
+        else f = convertor<float,S>::convert(x);
+        if constexpr (integer_value<D>) {
+            constexpr int lo = std::is_same_v<D,int32> ? INT32_MIN : std::is_same_v<D,int8> ? -128 : 0;
+            constexpr int hi = std::is_same_v<D,int32> ? INT32_MAX : std::is_same_v<D,int8> ? 127 : 255;
+            if (f!=f) return 0;
+            if (f<=float(lo)) return D(lo);
+            if (f>=float(hi)) return D(hi);
+            int i = int(f);
+            float delta = f-float(i);
+            if (delta>0.5f || (delta==0.5f && (i&1))) ++i;
+            if (delta< -0.5f || (delta== -0.5f && (i&1))) --i;
+            return D(i);
+        } else return convertor<D,float>::convert(f);
+    }
+};
+
 template<class S, class P>
 struct pair_traits {
     using unpacked_type = S;
@@ -110,6 +152,15 @@ struct pair_traits {
     __host__ __device__ static P pack(S x, S y) { return {x,y}; }
 };
 template<class T> struct packing;
+template<integer_byte T> struct packing<T> : pair_traits<T,integer_pair<T>> {};
+template<integer_byte T> struct packing<integer_pair<T>> : packing<T> {};
+template<integer_byte T> struct packing<integer_quad<T>> {
+    using unpacked_type = T;
+    using packed_type = integer_quad<T>;
+    __host__ __device__ static packed_type pack(T x) { return {{x,x,x,x}}; }
+};
+template<> struct packing<int32> : pair_traits<int32,int32_2> {};
+template<> struct packing<int32_2> : packing<int32> {};
 template<> struct packing<bf16> : pair_traits<bf16,bf16_2> {};
 template<> struct packing<bf16_2> : packing<bf16> {};
 template<> struct packing<half> : pair_traits<half,half_2> {};

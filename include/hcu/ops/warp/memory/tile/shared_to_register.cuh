@@ -9,7 +9,7 @@
 namespace kittens {
 template<int Rows, int Cols, class ST>
 __device__ inline void load(rt<typename ST::dtype,Rows,Cols>& dst, const st_subtile<ST,Rows,Cols>& src) {
-    constexpr int count = 8/sizeof(typename ST::dtype);
+    constexpr int count = rt_base<typename ST::dtype,row_l>::elements_per_thread;
 #pragma unroll
     for (int i=0; i<Rows/16; ++i)
 #pragma unroll
@@ -21,7 +21,7 @@ __device__ inline void load(rt<typename ST::dtype,Rows,Cols>& dst, const st_subt
             typename ST::dtype values[count];
             if (src.col % count == 0) {
                 int addr = ST::index((src.row+r)*ST::cols + src.col+c);
-                __builtin_memcpy(values, __builtin_assume_aligned(src.parent.data+addr,8), 8);
+                __builtin_memcpy(values, __builtin_assume_aligned(src.parent.data+addr,8), sizeof(values));
             } else {
                 // A manually constructed view can straddle two groups.
 #pragma unroll
@@ -41,7 +41,7 @@ __device__ inline void load(rt<T,Rows,Cols>& dst, const st<T,Rows,Cols>& src) {
 
 template<int Rows, int Cols, class ST>
 __device__ inline void load(rt<typename ST::dtype,Rows,Cols,col_l>& dst, const st_subtile<ST,Rows,Cols>& src) {
-    constexpr int count = 8/sizeof(typename ST::dtype);
+    constexpr int count = rt_base<typename ST::dtype,row_l>::elements_per_thread;
     // Each slot is on a different row. Address in the parent, even when
     // a view begins in the middle of an XOR group.
 #pragma unroll
@@ -63,7 +63,7 @@ __device__ inline void load(rt<T,Rows,Cols,col_l>& dst, const st<T,Rows,Cols>& s
 }
 
 template<class T, int Rows, int Cols, class U, class L>
-requires (!fp8_value<T> && (std::is_same_v<T,U> || std::is_same_v<U,float>) &&
+requires (!byte_value<T> && (std::is_same_v<T,U> || std::is_same_v<U,float>) &&
           (std::is_same_v<L,row_l> || std::is_same_v<L,col_l>))
 __device__ inline void store(st<T,Rows,Cols>& dst, const rt<U,Rows,Cols,L>& src) {
     using ST = st<T,Rows,Cols>;
@@ -81,11 +81,11 @@ __device__ inline void store(st<T,Rows,Cols>& dst, const rt<U,Rows,Cols,L>& src)
 #pragma unroll
             for (int s=0; s<4; ++s) values[s] = row.slot(s);
             const int addr = ST::index((16*i+xy.x)*Cols+16*j+xy.y);
-            __builtin_memcpy(__builtin_assume_aligned(dst.data+addr,8),values,8);
+            __builtin_memcpy(__builtin_assume_aligned(dst.data+addr,8),values,sizeof(values));
         }
     return;
 }
-template<fp8_value T, int Rows, int Cols, class L>
+template<byte_value T, int Rows, int Cols, class L>
 __device__ inline void store(st<T,Rows,Cols>& dst, const rt<T,Rows,Cols,L>& src) {
     using F = rt_base<T,L>;
 #pragma unroll

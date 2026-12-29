@@ -20,7 +20,7 @@ struct rv {
     using T = Value;
     using T2 = typename base_types::packing<T>::packed_type;
     using layout = Layout;
-    static_assert(std::is_same_v<T,float> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
+    static_assert(integer_value<T> || std::is_same_v<T,float> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
     static_assert(Length>0 && Length%16==0, "Invalid vector length");
     static constexpr bool is_naive = std::is_same_v<Layout,naive_l>;
     static constexpr bool is_ortho = std::is_same_v<Layout,ortho_l>;

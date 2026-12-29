@@ -14,7 +14,7 @@ template<int Waves> struct group {
     using source = matrix<bf16>;
     template<class T>
     __host__ __device__ static bool aligned(const matrix<T>& src, int col) {
-        static_assert(fp8_value<T> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
+        static_assert(integer_value<T> || fp8_value<T> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
         return (reinterpret_cast<uintptr_t>(src.raw_ptr) & 15) == 0 &&
                src.cols() % (16/sizeof(T)) == 0 && col % (16/sizeof(T)) == 0;
     }
@@ -85,6 +85,14 @@ template<int Waves> struct group {
         transfer<R,C,false,T> batch;
         batch.prefetch(src,p);
         batch.commit(dst);
+        return;
+    }
+    template<int R, int C, integer_value T, class Coord = coord<st<T,R,C>>>
+    __device__ static void store(const matrix<T>& dst, const st<T,R,C>& src, Coord idx) {
+        static_assert(std::is_same_v<Coord,coord<>> || std::is_same_v<Coord,coord<st<T,R,C>>>);
+        auto p = idx.unit_coord();
+        for (int j=threadIdx.x; j<R*C; j+=GROUP_THREADS)
+            dst[{p.b,p.d,p.r+j/C,p.c+j%C}] = src.at(j/C,j%C);
         return;
     }
     __device__ static void sync() {

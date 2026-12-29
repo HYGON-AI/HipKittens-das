@@ -9,7 +9,7 @@ template<class Value, int Length>
 struct alignas(16) sv {
     using T = Value;
     using dtype = T;
-    static_assert(std::is_same_v<T,float> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
+    static_assert(integer_value<T> || std::is_same_v<T,float> || std::is_same_v<T,bf16> || std::is_same_v<T,half>);
     static_assert(Length>0 && Length%16==0, "Invalid vector length");
     static constexpr int length = Length;
     T data[Length];
