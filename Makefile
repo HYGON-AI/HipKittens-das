@@ -3,6 +3,16 @@
 
 .DEFAULT_GOAL := all
 include make/hcu.mk
+TRAIN := kernels/hcu/train
+TRAIN_HEADERS := $(wildcard $(TRAIN)/*.cuh)
+standalone: $(OUT)/train
+python: $(OUT)/tk_train.so
+$(OUT)/train: $(TRAIN)/standalone.cpp tests/common/test.hpp $(TRAIN_HEADERS) $(CONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
+$(OUT)/tk_train.so: $(TRAIN)/binding.cpp $(TRAIN_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
+-include $(OUT)/train.d $(OUT)/tk_train.so.d
+
 MOE := kernels/hcu/moe
 MOE_HEADERS := $(wildcard $(MOE)/*.cuh)
 standalone: $(OUT)/moe
@@ -71,7 +81,7 @@ endif
 all: headers unit standalone
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(MOE_HEADERS) $(MLA_HEADERS) $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(TRAIN_HEADERS) $(MOE_HEADERS) $(MLA_HEADERS) $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
@@ -89,6 +99,8 @@ $(OUT)/tk_ops.so: $(OPS)/binding.cpp $(OPS_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 $(OUT)/tk_kernel.so: $(KERNEL)/binding.cpp $(GEMM_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
 check: all python
+	$(OUT)/train
+	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(TRAIN)/test.py
 	$(OUT)/moe
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(MOE)/test.py
 	$(OUT)/attn_mla

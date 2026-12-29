@@ -2,6 +2,34 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#include "kernels/hcu/train/kernel.cuh"
+#if defined(KITTENS_GFX938) || defined(BAD_TRAIN_HEADER)
+#include "kernels/hcu/train/fp8.cuh"
+#endif
+namespace hk_train {
+static_assert(requires(view<kittens::bf16> x,view<int64_t> t,view<float> f) {
+    gemm(x,x,f,order::tn);
+    glu(x,x,x,activation::gelu);
+    glu_backward(x,x,x,x,x,activation::silu);
+    cross_entropy(x,t,f,f);
+    cross_entropy_backward(f,x,t,f,x);
+});
+#ifdef BAD_TRAIN_MIX
+void invalid(view<kittens::bf16> x,view<kittens::half> y) { gemm(x,y,x); }
+#elif defined(BAD_TRAIN_INDEX)
+void invalid(view<kittens::half> x,view<float> t) { cross_entropy(x,t,t,t); }
+#elif defined(BAD_TRAIN_GLU)
+void invalid(view<float> x) { glu(x,x,x,activation::silu); }
+#elif defined(KITTENS_GFX938)
+static_assert(requires(view<kittens::bf8> a,view<kittens::fp8e4m3> b,view<kittens::half> y,view<float> s) {
+    gemm_fp8(a,b,y,order::nt,{s,s});
+    quantize_transpose_fp8(y,b,b,s,s);
+});
+#ifdef BAD_TRAIN_FP8
+void invalid(view<kittens::bf8> x,view<float> y) { gemm_fp8(x,y,y,order::nn,{}); }
+#endif
+#endif
+} // namespace hk_train
 #include "kernels/hcu/moe/kernel.cuh"
 #if defined(KITTENS_GFX938) || defined(BAD_MOE_HEADER)
 #include "kernels/hcu/moe/fp8.cuh"
