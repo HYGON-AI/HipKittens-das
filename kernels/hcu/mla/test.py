@@ -284,7 +284,9 @@ def csr_case(dtype, h, steps, page, causal, off=0, cache_type=None):
     l, cl = guarded((steps*2, h), torch.float, off)
     for x in (v, l, y, z):
         x.fill_(math.nan)
-    schedule(q, kv, y, ids, lens, ints([0, 0, 2, 4]), records, v, l, causal=causal,
+    # A larger grid with empty workers also exercises the two-panel path.
+    jobs = [0, 0, 2, 4] + ([4]*48 if h >= 32 and page != 1 else [])
+    schedule(q, kv, y, ids, lens, ints(jobs), records, v, l, causal=causal,
              lse=z.view(t, 1, h, 1), lse_order="token_major", trusted_device_pointers=True)
     mla.reduce_mla_work_splits(v, l, y, ints([0, 0, 2]), ints([[0, steps], [steps+1, t]]),
                                ints([0, steps]), lse=z, lse_order="token_major")
@@ -323,6 +325,10 @@ def csr_edges():
     kw = dict(num_kv_splits=4, workspace=ws, lse_order="token_major", lse=z)
     run(a, k, y, qo, ki, ids, tail, 1, **kw)
     out, lse = y.clone(), z.clone()
+    run(a, k, y, qo, ki, ids, 1, kv_last_page_lens=tail, **kw)
+    same(y, out)
+    same(z, lse)
+    checked(lambda: run(a, k, y, qo, ki, ids, tail, 1, kv_last_page_lens=tail))
     kw.update(trusted_device_pointers=True)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
@@ -366,6 +372,9 @@ def csr_edges():
                 for causal in (True, False):
                     csr_case(dtype, h, steps, page, causal)
         csr_case(dtype, 7, 3, 24, True, 17)
+        for heads in (31, 33, 65, 127):
+            csr_case(dtype, heads, 3, 24, True)
+            csr_case(dtype, heads, 2, 64, False, 17)
     if NEW:
         for qtype in (BF, FP, E4, E5):
             for kt in (E4, E5):
@@ -416,6 +425,65 @@ def work_edges():
     print("PASS work and reduce guards")
 
 
+def folded():
+    work, reduce = mla.dispatch_mla_work_v32, mla.reduce_mla_work_splits
+    ids, wi = ints([0, 1]), ints([0, 2])
+    for m, h in ((2, 64), (4, 32), (8, 16), (3, 37)):
+        info = ints([[0, 0, 0, m, 0, 1, 1, 0], [0, m, 0, m, 1, 2, 0, 0]])
+        q = torch.zeros(m, h, 576, dtype=BF, device="cuda")
+        k = torch.full((2, 1, 576), 2., dtype=BF, device="cuda")
+        k[1].fill_(6)
+        y = torch.full((m, h, 512), -7., dtype=BF, device="cuda")
+        z = torch.full((m, h), -3., device="cuda")
+        v, cv = guarded((2, m, h, 512), torch.float, 17)
+        l, cl = guarded((2, m, h), torch.float, 17)
+        kw = dict(lse=z, lse_order="token_major")
+        work(q, k, y, ids, None, ints([0]), ints([]).view(0, 8), v, l, **kw)
+        assert (y == -7).all() and (z == -3).all() and (l == 3).all() and (v == 3).all()
+        checked(lambda: work(q, k, y, ids, None, ints([0]), info, v, l[:, :, :-1].contiguous()))
+        checked(lambda: work(q, k, y, ids, None, wi, info, v.view(2, h, m, 512), l))
+        checked(lambda: work(q, k, y, ids, None, wi, info, v, l.view(2, h, m)))
+        for x in (v, v.view(2, m*h, 512)):
+            for a in (l, l[..., None], l.view(2, m*h), l.view(2, m*h, 1)):
+                v.fill_(math.nan)
+                l.fill_(math.nan)
+                work(q, k, y, ids, None, wi, info, x, a, **kw)
+                assert (v[0] == 2).all() and (v[1] == 6).all() and (l == 0).all()
+                l[0].fill_(math.inf)
+                for second, expected in ((0., 2), (math.inf, 4), (-math.inf, 2)):
+                    l[1].fill_(second)
+                    reduce(x, a, y, wi, ints([[0, m]]), ints([0, m]), **kw)
+                    assert (y == expected).all() and z.isposinf().all()
+        cv()
+        cl()
+    # Drive both split joins with positive overflow from finite inputs.
+    for h, off in ((1, 0), (16, 0), (64, 0), (35, 17)):
+        q, cq = guarded((1, h, 576), BF, off)
+        k, ck = guarded((2, 16, 576), BF, off)
+        q.zero_()
+        q[..., 512] = 64.
+        k[0].fill_(2.)
+        k[1].fill_(6.)
+        k[..., 512] = 64.
+        y, cy = guarded((1, h, 512), BF, off)
+        z = torch.empty(1, h, device="cuda")
+        ws = torch.empty(mla.split_workspace_floats(1, h, 2), device="cuda")
+        kw = dict(num_kv_splits=2, workspace=ws, softmax_scale=1.e37, lse_order="token_major")
+        for dense in (False, True):
+            y.fill_(math.nan)
+            z.fill_(math.nan)
+            if dense:
+                mla.dispatch_mla(q[:, None], k.view(1, 32, 576), y[:, None], lse=z[:, None], **kw)
+            else:
+                mla.dispatch_mla_paged_csr(q, k, y, ints([0, 1]), wi, ids, 1,
+                                          kv_last_page_lens=ints([16]), lse=z, **kw)
+            assert (y == 4).all() and z.isposinf().all() and ws[:2*h].isposinf().all()
+        cq()
+        ck()
+        cy()
+    print("PASS folded MTP, zero workers, infinite LSE and mixed keywords")
+
+
 def main():
     extremes()
     for dtype in (BF, FP):
@@ -425,6 +493,7 @@ def main():
     torch.manual_seed(903)
     csr_edges()
     work_edges()
+    folded()
     for t in (BF, FP):
         case("", 3, [3], [0], t)
         case("", 13, [3], [23], t, causal=True, offset=-1, right=8)

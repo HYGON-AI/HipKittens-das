@@ -189,12 +189,24 @@ template<class T> void external() {
         throw std::runtime_error("workspace bounds");
     opt.workspace={};
     opt.num_kv_splits=0;
-    view<float> so{split.ptr,{4,h,512}},sl{logs.ptr,{4,h}};
+    view<float> so{split.ptr,{2,2*h,512}},sl{logs.ptr,{2,2,h,1}};
     HK_CHECK(hipMemsetAsync(o.ptr,0xff,o.n*sizeof(T),opt.stream));
     launch_work_v32(a,b,out,ids,last,{wi.ptr,{3}},{work.ptr,{2,8}},so,sl,opt);
     reduce_work_splits(so,sl,out,{red.ptr,{2}},{map.ptr,{1,2}},{map.ptr,{2}},opt);
     test::finish();
     check(false);
+    launch_work_v32(a,b,out,ids,last,{wi.ptr,{1}},{nullptr,{0,8}},so,sl,opt);
+    test::finish();
+    check(false);
+    vector<float> src(4*h*512,2.f);
+    std::fill(src.begin()+2*h*512,src.end(),6.f);
+    buffer<float> v(src),z(vector<float>(4*h,INFINITY));
+    reduce_work_splits({v.ptr,{2,2,h,512}},{z.ptr,{2,2*h}},out,
+                       {red.ptr,{2}},{map.ptr,{1,2}},{map.ptr,{2}},opt);
+    test::finish();
+    for (auto x:o.read()) if (float(x)!=4.f) throw std::runtime_error("infinite partial output");
+    for (float x:l.read()) if (x!=INFINITY) throw std::runtime_error("infinite partial LSE");
+    std::cout<<"PASS folded MTP, empty worker grid and infinite LSE\n";
     HK_CHECK(hipStreamDestroy(opt.stream));
     for (auto& device:hk_mla::detail::split_pool) for (auto& slot:device)
         if (slot.mem) throw std::runtime_error("unexpected internal allocation");
