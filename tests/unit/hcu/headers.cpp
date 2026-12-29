@@ -58,6 +58,7 @@ void invalid(view<kittens::bf8> x,view<int> o,scales s) { grouped_gemm_fp8(x,x,o
 #endif
 #endif
 } // namespace hk_moe
+#include "kernels/hcu/mla/work.cuh"
 #include "kernels/hcu/mla/kernel.cuh"
 #if defined(KITTENS_GFX938) || defined(BAD_MLA_HEADER)
 #include "kernels/hcu/mla/fp8.cuh"
@@ -68,8 +69,16 @@ static_assert(requires(view<kittens::bf16> x,view<int> t,options o) {
     launch_varlen(x,x,x,t,t,1,1);
     launch_paged(x,x,x,t,t,1);
     launch_paged_varlen(x,x,x,t,t,t,1,1);
+    launch_paged_csr(x,x,x,t,t,t,t,1);
+    launch_work_v32(x,x,x,t,t,t,t);
+    reduce_work_splits({}, {}, x,t,t,t);
+    split_workspace_bytes(8,16,4);
 });
-#ifdef BAD_MLA_MIX
+#ifdef BAD_MLA_CSR
+void invalid(view<float> x,view<int> y) { launch_paged_csr(x,x,x,y,y,y,y,1); }
+#elif defined(BAD_MLA_WORK)
+void invalid(view<kittens::half> x,view<float> y) { launch_work_v32(x,x,x,{},{},y,y); }
+#elif defined(BAD_MLA_MIX)
 void invalid(view<kittens::bf16> x,view<kittens::half> y) { launch(x,x,y); }
 #elif defined(BAD_MLA_TYPE)
 void invalid(view<float> x) { launch(x,x,x); }
@@ -80,6 +89,8 @@ static_assert(requires(view<kittens::fp8e4m3> x,view<kittens::bf8> y,view<int> t
     launch_varlen_fp8(z,y,x,t,t,1,1,s);
     launch_paged_fp8(y,x,x,t,t,1,s);
     launch_paged_varlen_fp8(z,x,z,t,t,t,1,1,s);
+    launch_paged_csr_fp8(z,x,z,t,t,t,t,1);
+    launch_work_v32_fp8(x,y,z,t,t,t,t);
 });
 #ifdef BAD_MLA_FP8_OUT
 void invalid(view<kittens::bf8> x,scales s) { launch_fp8(x,x,x,s); }

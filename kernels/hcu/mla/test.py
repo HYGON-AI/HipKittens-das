@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-"""Absorbed MLA forward, with a materialized FP32 oracle on small cases."""
+"""Absorbed MLA forward with explicit FP32 and FP64 references."""
 import math
 import os
 import torch
@@ -167,11 +167,11 @@ def invalid():
     checked(lambda: mla.dispatch_mla_paged(q, k, o, ints([[0]]), ints([4]), 4))
     s = torch.ones(1, device="cuda")
     checked(lambda: mla.dispatch_mla_fp8(q, k.to(E4), o, q_scale=s, kv_scale=s))
-    checked(lambda: mla.dispatch_mla_fp8(q.to(E4), k.to(E5), o, kv_scale=s))
-    checked(lambda: mla.dispatch_mla_fp8(q, k.to(E4), o.to(E4), kv_scale=s))
+    checked(lambda: mla.dispatch_mla_fp8(q.to(E4), k.to(E5), o, kv_scale=s, q_scale=s.repeat(2)))
+    checked(lambda: mla.dispatch_mla_fp8(q, k.to(E4), o.to(E4), kv_scale=s, out_scale=s.repeat(2)))
     checked(lambda: mla.dispatch_mla_fp8(q, k.view(torch.uint8).view(torch.float8_e4m3fnuz), o, kv_scale=s))
     if not NEW:
-        for suffix in ("", "_varlen", "_paged", "_paged_varlen"):
+        for suffix in ("", "_varlen", "_paged", "_paged_varlen", "_paged_csr", "_work_v32"):
             try:
                 getattr(mla, "dispatch_mla"+suffix+"_fp8")(q, k.view(torch.uint8), o, kv_scale=s)
             except ValueError as ex:
@@ -235,6 +235,187 @@ def extremes():
     print("PASS extreme scores")
 
 
+def same(a, b):
+    assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def csr_case(dtype, h, steps, page, causal, off=0, cache_type=None):
+    compressed = cache_type is not None
+    suffix = "_fp8" if compressed else ""
+    route = getattr(mla, "dispatch_mla_paged_csr"+suffix)
+    old = getattr(mla, "dispatch_mla_paged_varlen"+suffix)
+    schedule = getattr(mla, "dispatch_mla_work_v32"+suffix)
+    t = steps*2+1
+    q, cq = guarded((t, h, 576), dtype, off, True)
+    kv, ck = guarded((4, page, 1, 576), cache_type or dtype, off, True)
+    y, co = guarded((t, h, 512), FP if compressed else dtype, off)
+    z, cz = guarded((t, h), torch.float, off)
+    tail = 1 if page <= 64 else 3
+    lens = None if page == 1 else ints([page, 0, 0, tail])
+    qo = ints([0, steps, steps, steps+1, t])
+    ki = ints([0, 1, 1, 1, 4])
+    ids = ints([3, 1, 2, 1])
+    tab = ints([[3, 0, 0], [0, 0, 0], [0, 0, 0], [1, 2, 1]])
+    counts = ints([page, 0, 0, 2*page+tail])
+    extra = dict(causal=causal, lse_order="token_major", lse=z, num_kv_splits=1)
+    y.fill_(math.nan)
+    z.fill_(math.nan)
+    route(q, kv, y, qo, ki, ids, lens, steps, **extra)
+    golden, log = y.clone(), z.clone()
+    zt = torch.empty(h, t, device="cuda")
+    old(q, kv, y, qo, tab, counts, steps, 3*page, causal=causal, lse=zt, num_kv_splits=1)
+    same(y, golden)
+    same(zt.t(), log)
+    if compressed:
+        scale = torch.ones(1, device="cuda")
+        kw = dict(kv_scale=scale, v_scale=scale)
+        if dtype in (E4, E5):
+            kw["q_scale"] = scale
+        route(q, kv, y, qo, ki, ids, lens, steps, 4*page, **kw, **extra)
+        same(y, golden)
+        same(z, log)
+    # One direct tile, one empty tile and two partials. The first slice
+    # ends one token before the batch tail, including for P > 1.
+    records = ints([[0, -1, 0, steps, 0, 1, 0, 0],
+                    [2, -1, steps, steps+1, 1, 1, 0, 0],
+                    [3, 0, steps+1, t, 1, 3, tail, 0],
+                    [3, steps, steps+1, t, 3, 4, 0, 0]])
+    v, cv = guarded((steps*2, h, 512), torch.float, off)
+    l, cl = guarded((steps*2, h), torch.float, off)
+    for x in (v, l, y, z):
+        x.fill_(math.nan)
+    schedule(q, kv, y, ids, lens, ints([0, 0, 2, 4]), records, v, l, causal=causal,
+             lse=z.view(t, 1, h, 1), lse_order="token_major", trusted_device_pointers=True)
+    mla.reduce_mla_work_splits(v, l, y, ints([0, 0, 2]), ints([[0, steps], [steps+1, t]]),
+                               ints([0, steps]), lse=z, lse_order="token_major")
+    assert not torch.isnan(v).any() and not torch.isnan(l).any()
+    assert not y[steps].count_nonzero() and z[steps].isneginf().all()
+    assert not golden[steps].count_nonzero() and log[steps].isneginf().all()
+    for start, block in [(0, kv[3]), (steps+1, kv.float()[ints([1, 2, 1]).long()].reshape(-1, 576)[:2*page+tail])]:
+        k = block.reshape(-1, 576).double()
+        for i in range(steps):
+            row = start+i
+            visible = k[:max(0, len(k)-steps+1+i)] if causal else k
+            a = q[row].double() @ visible.t()/24
+            ref = a.softmax(-1) @ visible[:, :512]
+            for result, logs in ((golden, log), (y, z)):
+                if not len(visible):
+                    assert not result[row].count_nonzero() and logs[row].isneginf().all()
+                    continue
+                error = (ref-result[row].double()).norm()/ref.norm().clamp_min(1e-12)
+                assert error < (.009 if dtype == BF else .002), (error, dtype, steps, page)
+                torch.testing.assert_close(logs[row].double(), a.logsumexp(-1), rtol=3e-5, atol=3e-5)
+    for guard in (cq, ck, co, cz, cv, cl):
+        guard()
+
+
+def csr_edges():
+    run = mla.dispatch_mla_paged_csr
+    a = torch.randn(1, 32, 576, dtype=BF, device="cuda")
+    k = torch.randn(8, 64, 576, dtype=BF, device="cuda")
+    y = torch.empty(1, 32, 512, device="cuda", dtype=BF)
+    z = torch.empty(1, 32, device="cuda")
+    qo = ints([0, 1])
+    ids, ki, tail = ints(range(8)), ints([0, 8]), ints([63])
+    size = mla.split_workspace_floats(1, 32, 4)
+    assert size*4 == mla.split_workspace_bytes(1, 32, 4)
+    ws, guard = guarded((size,), torch.float, 17)
+    kw = dict(num_kv_splits=4, workspace=ws, lse_order="token_major", lse=z)
+    run(a, k, y, qo, ki, ids, tail, 1, **kw)
+    out, lse = y.clone(), z.clone()
+    kw.update(trusted_device_pointers=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        run(a, k, y, qo, ki, ids, tail, 1, **kw)
+    for bound in (8, 0, 8):
+        y.fill_(math.nan)
+        ws.fill_(math.nan)
+        ki[1] = bound
+        graph.replay()
+        if bound:
+            same(y, out)
+            same(z, lse)
+            assert torch.isfinite(ws).all()
+        else:
+            assert not y.count_nonzero() and z.isneginf().all()
+    guard()
+    for s, e, last, idx in [(-1, 1, 1, 0), (0, 2, 1, 0), (0, 1, -1, 0),
+                             (0, 1, 65, 0), (0, 1, 1, -1), (0, 1, 1, 8)]:
+        run(a, k, y, qo, ints([s, e]), ints([idx]), ints([last]), 1, **kw)
+        assert not y.count_nonzero() and z.isneginf().all()
+    run(a, k[:0], y, qo, ints([0, 0]), ints([]), ints([0]), 1, **kw)
+    assert not y.count_nonzero() and z.isneginf().all()
+    run(a, k, y, qo, ki, ids, tail, 1, 1, **kw)
+    same(y[0], k[0, 0, :512].expand(32, -1))
+    checked(lambda: run(a, k, y, qo, ki, ids, None, 1))
+    checked(lambda: run(a, k, y, qo, ki, ids, tail, 1, workspace=z.flatten(), lse=z.t()))
+    checked(lambda: run(a, k, y, qo, ki, ids, tail, 1, num_kv_splits=-1))
+    checked(lambda: run(a, k, y, qo, ki, ids, tail, 1, lse_order="invalid"))
+    if NEW:
+        qa, kb = a.to(E5), k.to(E4)
+        fp = y.to(E4)
+        mla.dispatch_mla_paged_csr_fp8(qa, kb, fp, qo, ki, ids, tail, 1, **kw)
+        raw = fp.clone()
+        one = torch.ones(1, device="cuda")
+        mla.dispatch_mla_paged_csr_fp8(qa, kb, fp, qo, ki, ids, tail, 1, out_scale=one,
+                                       q_scale=one, kv_scale=one, **kw)
+        same(raw, fp)
+    for dtype in (BF, FP):
+        for steps, h in ((1, 128), (2, 64), (4, 32), (8, 16), (1, 64), (2, 32), (4, 16), (1, 16)):
+            for page in (1, 24, 64):
+                for causal in (True, False):
+                    csr_case(dtype, h, steps, page, causal)
+        csr_case(dtype, 7, 3, 24, True, 17)
+    if NEW:
+        for qtype in (BF, FP, E4, E5):
+            for kt in (E4, E5):
+                for i, steps in enumerate((1, 2, 4, 8)):
+                    csr_case(qtype, 128//steps, steps, (64, 24, 1, 64)[i], True, 17 if i==1 else 0, kt)
+    print("PASS CSR and persistent MLA, FP64, tails, metadata guards and external graph")
+
+
+def work_edges():
+    x = torch.zeros(2, 5, 576, dtype=BF, device="cuda")
+    kv = torch.ones(1, 1, 576, dtype=BF, device="cuda")
+    y = torch.full((2, 5, 512), 7., device="cuda", dtype=BF)
+    z = torch.full((2, 5), 7., device="cuda")
+    logs = torch.full((2, 5), -math.inf, device="cuda")
+    split = torch.full((2, 5, 512), math.nan, device="cuda")
+    kw = dict(lse=z, lse_order="token_major")
+    reduce = mla.reduce_mla_work_splits
+    # No contribution, followed by an unused slot. Neither may read a NaN partial.
+    reduce(split, logs, y, ints([0, 3, 3]), ints([0, 1, 1, 2]), ints([0, -1, 2]), **kw)
+    assert not y[0].count_nonzero() and z[0].isneginf().all()
+    assert (y[1] == 7).all() and (z[1] == 7).all()
+    work = mla.dispatch_mla_work_v32
+    ids, ptr = ints([0]), ints([0, 1])
+    for start, end in [(-1, 1), (1, 0), (0, 2)]:
+        work(x, kv, y, ids, None, ptr, ints([0, -1, 0, 1, start, end, 0, 0]), **kw)
+        assert not y[0].count_nonzero() and z[0].isneginf().all()
+    item = ints([[0, -1, 0, 1, 0, 1, 0, 0]])
+    work(x, kv, y, ids, None, ptr, item, **kw)
+    assert (y[0] == 1).all() and not z[0].count_nonzero()
+    for bad in [ints([-1, 1]), ints([0, 2])]:
+        work(x, kv, y, ids, None, bad, item, **kw)
+    assert (y[1] == 7).all() and (z[1] == 7).all()
+    checked(lambda: work(x, kv, y, ids, None, ptr, item[:, :7], **kw))
+    checked(lambda: work(x, kv, y, ids, None, ptr, item, split, z, **kw))
+    if not NEW:
+        checked(lambda: mla.dispatch_mla_work_v32_fp8(x, kv, y, ids, None, ptr, item))
+        checked(lambda: mla.dispatch_mla_paged_csr_fp8(x, kv, y, ptr, ptr, ids, None, 1))
+    if torch.cuda.device_count() >= 2:
+        dev, stream = torch.cuda.current_device(), torch.cuda.current_stream()
+        other = 1 if dev == 0 else 0
+        with torch.cuda.device(other):
+            foreign = ints([0])
+            checked(lambda: work(x, kv, y, foreign, None, ptr, item, trusted_device_pointers=True))
+            mla.dispatch_mla_paged_csr(x, kv, y, ptr, ptr, ids, None, 1, **kw)
+            assert torch.cuda.current_device() == other
+        assert torch.cuda.current_stream() == stream and (y[0] == 1).all()
+        print("PASS MLA device and stream restoration")
+    print("PASS work and reduce guards")
+
+
 def main():
     extremes()
     for dtype in (BF, FP):
@@ -242,6 +423,8 @@ def main():
             capacity(dtype, paged, 4096, 1)
             capacity(dtype, paged, 6, 4)
     torch.manual_seed(903)
+    csr_edges()
+    work_edges()
     for t in (BF, FP):
         case("", 3, [3], [0], t)
         case("", 13, [3], [23], t, causal=True, offset=-1, right=8)
