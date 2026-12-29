@@ -8,6 +8,10 @@ namespace hk_mla::detail {
 using byte=unsigned char;
 using F4=arch::f32x4;
 
+__device__ inline float unit(const float* x) {
+    return x ? __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(*x))) : 1.f;
+}
+
 __device__ inline float exp2_fast(float x) {
     // The native exponential flushes subnormal results to zero.
     return x<-126.f ? __builtin_amdgcn_exp2f(x+64.f)*0x1p-64f : __builtin_amdgcn_exp2f(x);
@@ -42,21 +46,27 @@ __device__ inline F4 read4(const void* ptr,size_t i,int fmt) {
 }
 
 __device__ inline size_t lse_index(const args& p,int row) {
+    if (p.token_major) return row;
     int t=row/p.h,h=row%p.h;
-    return p.cq ? size_t(h)*p.tq+t : (size_t(t/p.nq)*p.h+h)*p.nq+t%p.nq;
+    return p.packed ? size_t(h)*p.tq+t : (size_t(t/p.nq)*p.h+h)*p.nq+t%p.nq;
 }
 
-__device__ inline void output(const args& p,int row,int d,float y,float z) {
+__device__ inline void store(const args& p,int row,int d,float y) {
     size_t i=size_t(row)*512+d;
 #ifdef KITTENS_GFX938
     if (p.fo==2)
-        static_cast<fp8e4m3*>(p.o)[i]=arch::encode_fp8<fp8e4m3,true>(y/p.so[(row%p.h)*p.io]);
+        static_cast<fp8e4m3*>(p.o)[i]=arch::encode_fp8<fp8e4m3,true>(y/(p.so ? p.so[(row%p.h)*p.io] : 1.f));
     else
 #endif
     {
         unsigned short bits=p.fo ? __half_as_ushort(__float2half_rn(y)) : arch::bf16_bits(y);
         __builtin_memcpy(static_cast<byte*>(p.o)+i*2,&bits,2);
     }
+    return;
+}
+
+__device__ inline void output(const args& p,int row,int d,float y,float z) {
+    store(p,row,d,y);
     if (!d && p.lse) p.lse[lse_index(p,row)]=z;
     return;
 }
@@ -69,6 +79,41 @@ __device__ inline void finish(const args& p,int row,int d,float y,float z) {
         p.part[n*p.splits+entry*512+d]=y;
         if (!d) p.part[entry]=z;
     }
+    return;
+}
+
+// A packed single-step grid has one producer per batch/head even if
+// some queries are empty. Use its prefix directly, without a binary search.
+template<int V> __global__ __launch_bounds__(512/V) void join_single(args p) {
+    // Match the scalar join when the compiler vectorizes the four components.
+#pragma clang fp contract(off)
+    int b=blockIdx.y;
+    int qs=sequence::scalar(p.cq+b),qe=sequence::scalar(p.cq+b+1);
+    int end=sequence::scalar(p.cq+p.b);
+    if (unsigned(end)>unsigned(p.active_tq) || unsigned(qs)>=unsigned(end) ||
+        (!b && qs) || qe!=qs+1) return;
+    int row=qs*p.h+blockIdx.x,d=threadIdx.x*V;
+    size_t n=size_t(p.h)*p.active_tq;
+    using pack=float __attribute__((ext_vector_type(V)));
+    pack acc{};
+    float top=-INFINITY,den=0.f;
+    for (int s=0;s<p.splits;++s) {
+        size_t entry=size_t(s)*n+row;
+        float z=p.part[entry];
+        if (z==-INFINITY) continue;
+        float m=__builtin_fmaxf(z,top);
+        float a=exp2_fast((top-m)*1.4426950408889634f);
+        float w=exp2_fast((z-m)*1.4426950408889634f);
+        pack v;
+        __builtin_memcpy(&v,p.part+n*p.splits+entry*512+d,sizeof(v));
+#pragma unroll
+        for (int i=0;i<V;++i) acc[i]=acc[i]*a+w*v[i];
+        den=den*a+w;
+        top=m;
+    }
+#pragma unroll
+    for (int i=0;i<V;++i) store(p,row,d+i,den ? acc[i]/den : 0.f);
+    if (!d && p.lse) p.lse[lse_index(p,row)]=den ? top+logf(den) : -INFINITY;
     return;
 }
 
@@ -142,7 +187,7 @@ __global__ __launch_bounds__(64) void stream_forward(args p) {
         q[j][1]=read4(p.q,x+l*8+4,p.fq);
         rope[j]=read4(p.q,x+512+(l&~3),p.fq)[l%4];
         top[j]=-INFINITY;
-        scale[j]=p.scale*(p.sk ? *p.sk : 1.f)*(p.sq ? p.sq[(row%p.h)*p.iq] : 1.f);
+        scale[j]=p.scale*unit(p.sk)*(p.sq ? p.sq[(row%p.h)*p.iq] : 1.f);
         low[j]=seq.clip(seq.lo+row/p.h);
         high[j]=seq.clip(seq.hi+row/p.h);
     }
@@ -180,7 +225,7 @@ __global__ __launch_bounds__(64) void stream_forward(args p) {
     }
 #pragma unroll
     for (int j=0;j<M;++j) if (j<seq.count) {
-        float mul=den[j] ? (p.sv ? *p.sv : 1.f)/den[j] : 0.f;
+        float mul=den[j] ? unit(p.sv)/den[j] : 0.f;
         float z=den[j] ? top[j]+logf(den[j]) : -INFINITY;
 #pragma unroll
         for (int i=0;i<8;++i) finish(p,seq.base+j,l*8+i,acc[j][i/4][i%4]*mul,z);

@@ -36,11 +36,13 @@ const Handles& handles(const py::capsule& owner) {
 struct batch {
     const Handles& h;
     int device=-1;
+    bool standard=true;
 
     template<class T> view<T> tensor(const obj& x,const obj& dtype,bool table=false) {
         require(py::isinstance(x,h.tensor) && x.attr("is_cuda").cast<bool>() &&
                 x.attr("layout").ptr()==h.strided.ptr() && !x.attr("is_neg")().cast<bool>() &&
                 x.attr("dtype").ptr()==dtype.ptr(),"expected a strided GPU tensor with the required dtype");
+        standard=standard && reinterpret_cast<PyObject*>(Py_TYPE(x.ptr()))==h.tensor.ptr();
         int id=x.attr("device").attr("index").cast<int>();
         if (device<0) device=id;
         require(device==id,"all tensors must share a device");
@@ -70,6 +72,11 @@ struct batch {
     }
 };
 
+lse_layout order(const std::string& name) {
+    require(name=="head_major" || name=="token_major","expected head_major or token_major");
+    return name=="token_major" ? lse_layout::token_major : lse_layout::head_major;
+}
+
 void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv,const obj& out,
               const py::args& args,py::kwargs kw) {
 #ifndef KITTENS_GFX938
@@ -94,22 +101,50 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
         require(n>=INT_MIN && n<=INT_MAX,"bound out of range");
         return int(n);
     };
-    auto floats=[&](const char* key) {
-        obj v=get(key);
+    auto optional=[&](const char* key) { return get(key,i<args.size()); };
+    auto floats=[&](const char* key,bool pos=false) {
+        obj v=pos ? optional(key) : get(key);
         return v.is_none() ? view<float>{} : x.tensor<float>(v,h.f32);
     };
     detail::index idx{mode};
+    bool work=mode==topology::work_v32,csr=mode==topology::paged_csr;
     bool packed=mode==topology::packed || mode==topology::paged_packed;
     bool paged=mode==topology::paged || mode==topology::paged_packed;
+    view<int> ptr,items;
+    view<float> split,logs;
     if (packed) idx.cq=x.tensor<int>(get("cu_seqlens_q",true),h.i32);
     if (mode==topology::packed) idx.ck=x.tensor<int>(get("cu_seqlens_k",true),h.i32);
     if (paged) {
         idx.table=x.tensor<int>(get("block_table",true),h.i32,true);
         idx.length=x.tensor<int>(get("seqlens_k",true),h.i32);
     }
-    if (packed) idx.max_q=integer("max_seqlen_q",true);
-    if (packed || paged) idx.max_k=integer("max_seqlen_k",true);
+    if (csr || work) {
+        if (csr) {
+            idx.cq=x.tensor<int>(get("qo_indptr",true),h.i32);
+            idx.ck=x.tensor<int>(get("kv_indptr",true),h.i32);
+        }
+        idx.table=x.tensor<int>(get(kw.contains("kv_indices") ? "kv_indices" : "kv_page_indices",true),h.i32);
+        if (!csr || i==args.size() || !PyLong_CheckExact(args[i].ptr())) {
+            obj tail=optional("kv_last_page_lens");
+            if (!tail.is_none()) idx.length=x.tensor<int>(tail,h.i32);
+        }
+        if (work) {
+            ptr=x.tensor<int>(get("work_indptr",true),h.i32);
+            items=x.tensor<int>(get("work_info_set",true),h.i32);
+            split=floats("split_output",true);
+            logs=floats("split_lse",true);
+        }
+    }
+    if (packed || csr) idx.max_q=integer("max_seqlen_q",true);
+    if (packed || paged || csr) idx.max_k=integer("max_seqlen_k",!csr || i<args.size());
     options opt{};
+    opt.workspace=floats("workspace");
+    opt.num_kv_splits=integer("num_kv_splits",false,0);
+    if (obj v=get("lse_order");!v.is_none()) opt.lse_order=order(v.cast<std::string>());
+    if (obj v=get("trusted_device_pointers");!v.is_none()) {
+        require(PyBool_Check(v.ptr()),"trusted_device_pointers must be bool");
+        opt.trusted_device_pointers=v.cast<bool>();
+    }
     if (obj v=get("causal");!v.is_none()) {
         require(PyBool_Check(v.ptr()),"causal must be bool");
         opt.causal=v.cast<bool>();
@@ -129,12 +164,14 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
     opt.lse=floats("lse");
     scales sc{};
     if (fp8) sc={floats("kv_scale"),floats("q_scale"),floats("v_scale"),floats("out_scale")};
+    opt.trusted_device_pointers&=x.standard;
     require(i==args.size() && used==kw.size(),"unexpected or duplicate MLA arguments");
     kittens::py::scoped_device guard(x.device);
     opt.stream=kittens::py::current_stream(h.torch,q);
     {
         py::gil_scoped_release release;
-        detail::execute(a,b,c,fq,fk,fo,idx,opt,sc);
+        if (work) detail::execute_work(a,b,c,fq,fk,fo,idx.table,idx.length,ptr,items,split,logs,opt,sc);
+        else detail::execute(a,b,c,fq,fk,fo,idx,opt,sc);
     }
     guard.restore();
     return;
@@ -144,8 +181,8 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
 PYBIND11_MODULE(tk_mla,m) {
     py::capsule owner(new cache,[](void* ptr) { delete static_cast<cache*>(ptr); return; });
     m.add_object("_handles",owner);
-    const char* names[]={"","_varlen","_paged","_paged_varlen"};
-    for (int j=0;j<4;++j) for (bool fp8:{false,true}) {
+    const char* names[]={"","_varlen","_paged","_paged_varlen","_paged_csr","_work_v32"};
+    for (int j=0;j<6;++j) for (bool fp8:{false,true}) {
         auto name=std::string("dispatch_mla")+names[j]+(fp8 ? "_fp8" : "");
         m.def(name.c_str(),[owner,j,fp8](const obj& q,const obj& kv,const obj& out,
                                        const py::args& args,py::kwargs kw) {
@@ -153,5 +190,36 @@ PYBIND11_MODULE(tk_mla,m) {
             return;
         },py::arg("q"),py::arg("kv"),py::arg("out"));
     }
+    m.def("split_workspace_floats",&split_workspace_floats,
+          py::arg("active_tq"),py::arg("h"),py::arg("splits"));
+    m.def("split_workspace_bytes",&split_workspace_bytes,
+          py::arg("active_tq"),py::arg("h"),py::arg("splits"));
+    m.def("reduce_mla_work_splits",[owner](const obj& split,const obj& logs,const obj& out,
+               const obj& ptr,const obj& ranges,const obj& offsets,const obj& lse,
+               const std::string& layout,bool trust,const obj& scale) {
+        const auto& h=handles(owner);
+        batch x{h};
+        int fo;
+        auto c=x.data(out,fo);
+        require(fo<=2,"invalid output dtype");
+        auto v=x.tensor<float>(split,h.f32),l=x.tensor<float>(logs,h.f32);
+        auto a=x.tensor<int>(ptr,h.i32),b=x.tensor<int>(ranges,h.i32),d=x.tensor<int>(offsets,h.i32);
+        options opt;
+        opt.lse_order=order(layout);
+        if (!lse.is_none()) opt.lse=x.tensor<float>(lse,h.f32);
+        auto so=scale.is_none() ? view<float>{} : x.tensor<float>(scale,h.f32);
+        opt.trusted_device_pointers=trust && x.standard;
+        kittens::py::scoped_device guard(x.device);
+        opt.stream=kittens::py::current_stream(h.torch,out);
+        {
+            py::gil_scoped_release release;
+            detail::execute_reduce(c,fo,v,l,a,b,d,opt,so);
+        }
+        guard.restore();
+        return;
+    },py::arg("split_output"),py::arg("split_lse"),py::arg("out"),
+      py::arg("reduce_indptr"),py::arg("reduce_final_map"),py::arg("reduce_partial_map"),
+      py::arg("lse")=py::none(),py::arg("lse_order")="head_major",
+      py::arg("trusted_device_pointers")=false,py::arg("out_scale")=py::none());
     return;
 }
