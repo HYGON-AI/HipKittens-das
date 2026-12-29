@@ -460,7 +460,7 @@ loss.backward()
 
 [FP8 入口](kernels/hcu/train/fp8.cuh) 支持 E4M3FN 和 E5M2，拒绝 FNUZ。比例为 FP32 反量化乘数。`gemm_fp8(a,b,out,scale_a,scale_b,mode="NT",group="T")` 和 `bmm_fp8` 接受四种编码配对，输出 BF16、FP16 或 FP32。T 用两个 [1]，R 用 [M] 和 [N]。B128 每 128 个 K 元素独立缩放，设 G 为 K 向上除以 128，比例为 [M,G] 和 [ceil(N/128),G]，右侧也支持 [N,G]。R 和 B128 的比例可独立前置批次维。
 
-`quantize_transpose_fp8(x,y,yt,scale,scale_t,group="B128",known_scale=None)` 读取 BF16 或 FP16 的 [M,N]，写出 [M,N] 与 [N,M]。B128 在每个方向沿末维独立计算每行每 128 个元素的比例，含尾组。T 可传已知正有限 [1]，否则在调用方的比例槽内清零、并行归约非负峰值并转换比例，再生成双视图。自动 T 捕获四个核节点，已知 T 和 B128 各捕获一个。比例为有限值绝对最大值除以 448 或 57344，下限为 FP32 最小正规数，零组取 1。无穷值饱和，NaN 不参与峰值统计。`fp8_linear(x,w,"T")` 前向使用 E4，反向梯度使用 E5，执行 NT、NN、TN。选择 B128 时反向使用独立转置比例与转置视图，按 NT 执行两次乘法。
+`quantize_transpose_fp8(x,y,yt,scale,scale_t,group="B128",known_scale=None)` 读取 BF16 或 FP16 的 [M,N]，写出 [M,N] 与 [N,M]。B128 在每个方向沿末维独立计算每行每 128 个元素的比例，含尾组。T 可传已知正有限 [1]，否则在调用方的比例槽内清零、并行归约非负峰值并转换比例，再生成双视图。自动 T 依次发射四个核，已知 T 和 B128 各发射一个。实测运行时通过 `hipGraphGetNodes` 枚举单次调用的捕获图时，自动 T 返回两个节点，已知 T 和 B128 各返回一个。图节点数取决于运行时。比例为有限值绝对最大值除以 448 或 57344，下限为 FP32 最小正规数，零组取 1。无穷值饱和，NaN 不参与峰值统计。`fp8_linear(x,w,"T")` 前向使用 E4，反向梯度使用 E5，执行 NT、NN、TN。选择 B128 时反向使用独立转置比例与转置视图，按 NT 执行两次乘法。
 
 ## 上游来源
 本项目选择性适配 [HazyResearch/HipKittens](https://github.com/HazyResearch/HipKittens.git) 的接口和算子示例，遵循 [MIT 许可证](LICENSE)。
