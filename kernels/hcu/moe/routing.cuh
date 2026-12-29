@@ -5,87 +5,113 @@
 #include "common.cuh"
 
 namespace hk_moe::detail {
-template<bool Maximum>
-__device__ inline float reduce(float x) {
-#pragma unroll
-    for (int j=1;j<64;j*=2) {
-        float v=__shfl_xor(x,j,64);
-        if constexpr (Maximum) x=__builtin_fmaxf(x,v);
-        else x+=v;
-    }
-    return x;
-}
-
 __device__ inline float logistic(float x) {
     float z=exp_negative(-__builtin_fabsf(x));
     return (x<0.f ? z : 1.f)/(1.f+z);
 }
 
-// A strict lexicographic cursor avoids storing a K-element history, even
-// for K=E. Four cached scores cover the common case of up to 256 experts.
-template<class T,bool Cached>
+using key_type=unsigned long long;
+
+// Canonicalize signed zero, reverse the negative half, then break ties by ID.
+// Zero is strictly below every valid key, including a score of -infinity.
+__device__ inline key_type rank_key(float score,int i) {
+    unsigned u=std::bit_cast<unsigned>(score);
+    if ((u<<1)==0) u=0;
+    unsigned rank=(u>>31) ? ~u : u^0x80000000u;
+    return (key_type(rank)<<32)|~unsigned(i);
+}
+
+__device__ inline float key_score(key_type key) {
+    unsigned rank=unsigned(key>>32);
+    return std::bit_cast<float>(rank>>31 ? rank^0x80000000u : ~rank);
+}
+
+template<class T,int W,int Items>
 __global__ __launch_bounds__(128) void select(const T* logits,int* ids,float* weights,
         int tokens,int e,int k,bool sigmoid,const float* bias,bool renorm,float factor) {
-    int l=laneid();
-    for (int64_t t=blockIdx.x*2+warpid();t<tokens;t+=gridDim.x*2) {
+    int l=laneid()%W;
+    constexpr int rows=128/W;
+    for (int64_t t=blockIdx.x*rows+threadIdx.x/W;t<tokens;t+=gridDim.x*rows) {
         const T* x=logits+t*e;
-        float top=-INFINITY,total=0.f;
-        float buf[4]{};
-        if (!sigmoid) {
-            for (int64_t i=l;i<e;i+=64) top=__builtin_fmaxf(top,float(x[i]));
-            top=reduce<true>(top);
-        }
-        auto value=[&](int i) {
+        auto key=[&](int i) {
             float a=float(x[i]);
-            return sigmoid ? logistic(a) : exp_negative(a-top);
+            return rank_key(bias ? logistic(a)+bias[i] : a,i);
         };
-        if constexpr (Cached) {
+        key_type buf[Items ? Items : 1]{};
 #pragma unroll
-            for (int j=0;j<4;++j) if (64*j+l<e) {
-                buf[j]=value(64*j+l);
-                total+=buf[j];
-            }
-        } else if (!sigmoid && !renorm) {
-            for (int64_t i=l;i<e;i+=64) total+=value(int(i));
-        }
-        if (!sigmoid && !renorm) total=reduce<false>(total);
-        float prev=INFINITY,den=0.f;
-        int last=-1;
+        for (int j=0;j<Items;++j)
+            if (W*j+l<e) buf[j]=key(W*j+l);
+
+        float top=0.f,den=0.f;
+        key_type cursor=~key_type(0);
         for (int j=0;j<k;++j) {
-            float best=-INFINITY;
-            int winner=INT_MAX;
-            auto visit=[&](int i,float raw) {
-                float f=bias ? raw+bias[i] : raw;
-                if ((f<prev || (f==prev && i>last)) &&
-                    (f>best || (f==best && i<winner))) {
-                    best=f;
-                    winner=i;
+            key_type best=0;
+            if constexpr (Items) {
+#pragma unroll
+                for (int a=0;a<Items;++a) {
+                    if (buf[a]<cursor && buf[a]>best) best=buf[a];
                 }
-            };
-            if constexpr (Cached) {
-#pragma unroll
-                for (int a=0;a<4;++a) if (64*a+l<e) visit(64*a+l,buf[a]);
             } else {
-                for (int64_t i=l;i<e;i+=64) visit(int(i),value(int(i)));
+                for (int64_t i=l;i<e;i+=W) {
+                    key_type candidate=key(int(i));
+                    if (candidate<cursor && candidate>best) best=candidate;
+                }
             }
-            prev=reduce<true>(best);
-            int idx=best==prev ? winner : INT_MAX;
 #pragma unroll
-            for (int a=1;a<64;a*=2) idx=min(idx,__shfl_xor(idx,a,64));
-            last=idx;
-            float w=idx<e ? value(idx) : 0.f;
+            for (int a=1;a<W;a*=2) {
+                key_type other=__shfl_xor(best,a,W);
+                best=other>best ? other : best;
+            }
+            cursor=best;
+            int idx=int(~unsigned(best));
+            float f=bias ? float(x[idx]) : key_score(best);
+            if (!j) top=f;
+            float w=sigmoid ? logistic(f) : __builtin_isfinite(top) ? exp_negative(f-top) : 0.f;
             den+=w;
-            if (l==(j&63)) {
-                ids[t*k+j]=idx<e ? idx : -1;
+            if (l==(j%W)) {
+                ids[t*k+j]=idx;
                 weights[t*k+j]=w;
             }
         }
-        den=renorm ? den : sigmoid ? 1.f : total;
-        for (int64_t j=l;j<k;j+=64) {
+        if (!renorm) {
+            den=1.f;
+            if (!sigmoid && __builtin_isfinite(top)) {
+                den=0.f;
+                for (int64_t i=l;i<e;i+=W) den+=exp_negative(float(x[i])-top);
+#pragma unroll
+                for (int a=1;a<W;a*=2) den+=__shfl_xor(den,a,W);
+            }
+        }
+        for (int64_t j=l;j<k;j+=W) {
             auto& w=weights[t*k+j];
             w=den>0.f ? (w/den)*factor : 0.f;
         }
     }
+    return;
+}
+
+template<class T> requires (narrow<T> || std::is_same_v<T,float>)
+inline void launch_topk(view<T> logits,view<int> ids,view<float> weights,router cfg,launch_context ctx) {
+    auto x=logits.get(),i=ids.get(),w=weights.get(),b=cfg.bias.get();
+    int t=x.d[0],e=x.d[1],k=i.d[1];
+    bool sigmoid=cfg.mode==routing::sigmoid;
+    require(x.rank==2 && i.matches({t,k}) && k<=e && w.matches({t,k}),"expected [T,E], [T,K], 1 <= K <= E");
+    require((sigmoid || cfg.mode==routing::softmax) && std::isfinite(cfg.factor) &&
+            (!b.rank || (sigmoid && b.matches({e}))),"expected finite factor and optional sigmoid bias[E]");
+    ctx.validate({x,b},{i,w});
+    auto run=[&]<int W,int Items>() {
+        constexpr int rows=128/W;
+        select<T,W,Items><<<grid((size_t(t)+rows-1)/rows),128,0,ctx.stream>>>(
+            static_cast<T*>(x.ptr),static_cast<int*>(i.ptr),static_cast<float*>(w.ptr),
+            t,e,k,sigmoid,static_cast<float*>(b.ptr),cfg.renormalize,cfg.factor);
+    };
+    if (e<=8) run.template operator()<8,1>();
+    else if (e<=16) run.template operator()<16,1>();
+    else if (e<=32) run.template operator()<32,1>();
+    else if (e<=64) run.template operator()<64,1>();
+    else if (e<=256) run.template operator()<64,4>();
+    else run.template operator()<64,0>();
+    HK_CHECK(hipGetLastError());
     return;
 }
 } // namespace hk_moe::detail
@@ -93,22 +119,7 @@ __global__ __launch_bounds__(128) void select(const T* logits,int* ids,float* we
 namespace hk_moe {
 template<class T> requires (detail::narrow<T> || std::is_same_v<T,float>)
 inline void topk(view<T> logits,view<int> ids,view<float> weights,router cfg={},hipStream_t st=nullptr) {
-    using detail::require;
-    auto x=logits.get(),i=ids.get(),w=weights.get(),b=cfg.bias.get();
-    int t=x.d[0],e=x.d[1],k=i.d[1];
-    bool sigmoid=cfg.mode==routing::sigmoid;
-    require(x.rank==2 && i.matches({t,k}) && k<=e && w.matches({t,k}),"expected [T,E], [T,K], 1 <= K <= E");
-    require((sigmoid || cfg.mode==routing::softmax) && std::isfinite(cfg.factor) &&
-            (!b.rank || (sigmoid && b.matches({e}))),"expected finite factor and optional sigmoid bias[E]");
-    detail::check(st,{x,b},{i,w});
-    auto run=[&]<bool Cached>() {
-        detail::select<T,Cached><<<detail::grid((size_t(t)+1)/2),128,0,st>>>(
-            static_cast<T*>(x.ptr),static_cast<int*>(i.ptr),static_cast<float*>(w.ptr),
-            t,e,k,sigmoid,static_cast<float*>(b.ptr),cfg.renormalize,cfg.factor);
-    };
-    if (e<=256) run.template operator()<true>();
-    else run.template operator()<false>();
-    HK_CHECK(hipGetLastError());
+    detail::launch_topk(logits,ids,weights,cfg,{st});
     return;
 }
 } // namespace hk_moe

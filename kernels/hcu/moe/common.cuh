@@ -104,6 +104,15 @@ inline int units(int device) {
     return prop.multiProcessorCount;
 }
 
+using buffers=std::initializer_list<storage>;
+inline void check_aliases(buffers reads,buffers writes) {
+    for (const auto& y:writes) {
+        for (const auto& x:reads) require(x.disjoint(y),"output overlaps input");
+        for (const auto& z:writes) if (&z!=&y) require(z.disjoint(y),"outputs overlap");
+    }
+    return;
+}
+
 inline void check(hipStream_t stream,std::initializer_list<storage> reads,
                   std::initializer_list<storage> writes) {
     int dev;
@@ -115,13 +124,26 @@ inline void check(hipStream_t stream,std::initializer_list<storage> reads,
     }
     units(dev);
     for (auto& x:reads) x.check(dev);
-    for (auto& y:writes) {
-        y.check(dev);
-        for (auto& x:reads) require(x.disjoint(y),"output overlaps input");
-        for (auto& z:writes) if (&z!=&y) require(z.disjoint(y),"outputs overlap");
-    }
+    for (auto& y:writes) y.check(dev);
+    check_aliases(reads,writes);
     return;
 }
+
+// Public launches validate the stream and the full range of every allocation.
+// The extension can also launch with a verified tensor device and current stream.
+struct launch_context {
+    hipStream_t stream;
+    int managed_device=-1;
+
+    void validate(buffers reads,buffers writes) const {
+        if (managed_device<0) check(stream,reads,writes);
+        else {
+            units(managed_device);
+            check_aliases(reads,writes);
+        }
+        return;
+    }
+};
 
 template<class T> concept payload=narrow<T> || std::is_same_v<T,int8>
 #ifdef KITTENS_GFX938
