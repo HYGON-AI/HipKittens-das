@@ -4,6 +4,7 @@
 #include "kernel.cuh"
 #ifdef KITTENS_GFX938
 #include "fp8.cuh"
+#include "v40.cuh"
 #endif
 #include "tests/common/test.hpp"
 
@@ -214,6 +215,61 @@ template<class T> void external() {
     return;
 }
 
+#ifdef KITTENS_GFX938
+// A uniform cache gives a closed-form reference for both value slices.
+void v40() {
+    using F=kittens::fp8e4m3;
+    constexpr int h=32,n=32;
+    buffer<unsigned char> q(vector<unsigned char>(512*h,0));
+    buffer<bf16> qr(vector<bf16>(64*h,bf16(0.f))),kr(vector<bf16>(64*n,bf16(2.f))),out(h*512);
+    buffer<int> ptr(vector<int>{0,1}),idx(vector<int>{0,1}),len(vector<int>{16}),end(vector<int>{0,2});
+    buffer<int> work(vector<int>{0,0,0,1,0,1,16,0,0,1,0,1,1,2,0,0});
+    buffer<float> sink(vector<float>(h,logf(float(n)))),lse(h),v(2*h*512),l(2*h);
+    auto opt=defaults_v40();
+    opt.lse={lse.ptr,{h,1}};
+    opt.num_kv_splits=2;
+    buffer<float> ws(split_workspace_floats(1,h,2));
+    opt.workspace={ws.ptr,{int(split_workspace_floats(1,h,2))}};
+    view<int> ids{idx.ptr,{2}},last{len.ptr,{1}},two{end.ptr,{2}},one{ptr.ptr,{2}};
+    view<bf16> y{out.ptr,{1,h,512}},a{qr.ptr,{1,h,64}},b{kr.ptr,{2,16,64}};
+    view<F> x{reinterpret_cast<F*>(q.ptr),{1,h,512}};
+    view<float> s{sink.ptr,{h}};
+    auto check=[&]() {
+        test::finish();
+        auto z=out.read();
+        for (int i=0;i<h*512;++i)
+            if (float(z[i])!=(i%512>=448 ? 1.f : i%512<32 ? 0.f : 0.5f))
+                throw std::runtime_error("incorrect v4.0 value or sink");
+        for (float u:lse.read()) if (!(fabsf(u-logf(2*n))<2e-6f))
+            throw std::runtime_error("incorrect v4.0 LSE");
+        HK_CHECK(hipMemset(out.ptr,255,sizeof(bf16)*h*512));
+        HK_CHECK(hipMemset(lse.ptr,255,sizeof(float)*h));
+    };
+    for (int pad:{0,127,255}) {
+        vector<unsigned char> raw(n*512,static_cast<unsigned char>(pad));
+        for (int i=0;i<n;++i) {
+            auto row=raw.data()+i*512;
+            std::fill_n(row,448,0x38);
+            std::fill_n(row+448,14,127);
+            row[448]=0;
+        }
+        buffer<unsigned char> data(raw);
+        view<F> k{reinterpret_cast<F*>(data.ptr),{2,16,1,512}};
+        launch_paged_csr_v40(x,a,k,b,y,one,two,ids,last,1,-1,s,opt);
+        check();
+        auto direct=opt;
+        direct.workspace={};
+        direct.num_kv_splits=0;
+        view<float> pv{v.ptr,{2,h,512}},pl{l.ptr,{2,h}};
+        launch_work_v40(x,a,k,b,y,ids,last,two,{work.ptr,{2,8}},pv,pl,s,direct);
+        reduce_work_splits(pv,pl,y,two,one,ids,direct);
+        check();
+    }
+    std::cout<<"PASS v4.0 full value, scale zero, ignored padding and split sink\n";
+    return;
+}
+#endif
+
 void extremes() {
     vector<bf16> q(576,bf16(0.f)),kv(2*576,bf16(0.f));
     q[512]=bf16(1024.f);
@@ -247,6 +303,7 @@ int main() {
     check<half>(13,19,0);
     check<half>(3,71,17);
 #ifdef KITTENS_GFX938
+    v40();
     compressed();
 #endif
     std::cout<<"PASS MLA\n";

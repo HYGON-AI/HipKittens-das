@@ -63,6 +63,9 @@ void invalid(view<kittens::bf8> x,view<int> o,scales s) { grouped_gemm_fp8(x,x,o
 #if defined(KITTENS_GFX938) || defined(BAD_MLA_HEADER)
 #include "kernels/hcu/mla/fp8.cuh"
 #endif
+#if defined(KITTENS_GFX938) || defined(BAD_MLA_V40)
+#include "kernels/hcu/mla/v40.cuh"
+#endif
 namespace hk_mla {
 static_assert(requires(view<kittens::bf16> x,view<int> t,options o) {
     launch(x,x,x,o);
@@ -83,6 +86,10 @@ void invalid(view<kittens::bf16> x,view<kittens::half> y) { launch(x,x,y); }
 #elif defined(BAD_MLA_TYPE)
 void invalid(view<float> x) { launch(x,x,x); }
 #elif defined(KITTENS_GFX938)
+static_assert(requires(view<kittens::fp8e4m3> x,view<kittens::bf16> z,view<int> t) {
+    launch_paged_csr_v40(x,z,x,z,z,t,t,t,t,1);
+    launch_work_v40(x,z,x,z,z,t,t,t,t);
+});
 static_assert(requires(view<kittens::fp8e4m3> x,view<kittens::bf8> y,view<int> t,
                        view<kittens::half> z,scales s) {
     launch_fp8(x,y,z,s);

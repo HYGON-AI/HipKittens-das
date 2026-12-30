@@ -184,15 +184,15 @@ inline void set_lse(args& p,storage l,lse_layout order) {
 // Format numbers are private to the launch boundary. Half types are 0/1,
 // OCP E4M3FN and E5M2 are 2/3. Typed entry points restrict valid triples.
 inline args prepare(storage q,storage k,storage o,int fq,int fk,int fo,
-                    index idx,options opt,scales sc,int& cu) {
+                    index idx,options opt,scales sc,int& cu,int width=576) {
     bool work=idx.kind==topology::work_v32;
     bool csr=idx.kind==topology::paged_csr;
     bool packed=csr || work || idx.kind==topology::packed || idx.kind==topology::paged_packed;
     bool paged=csr || work || idx.kind==topology::paged || idx.kind==topology::paged_packed;
     auto cq=idx.cq.get(),ck=idx.ck.get(),tab=idx.table.get(),len=idx.length.get();
     auto sq=sc.q.get(),sk=sc.kv.get(),sv=sc.v.get(),so=sc.out.get(),l=opt.lse.get();
-    require(q.rank==(packed?3:4) && q.d[q.rank-1]==576 && q.bytes && o.rank==q.rank &&
-            o.d[o.rank-1]==512 && std::equal(q.d,q.d+q.rank-1,o.d),"expected Q[...,H,576] and O[...,H,512]");
+    require(q.rank==(packed?3:4) && q.d[q.rank-1]==width && q.bytes && o.rank==q.rank &&
+            o.d[o.rank-1]==512 && std::equal(q.d,q.d+q.rank-1,o.d),"invalid query or output shape");
     args p{};
     p.q=q.ptr; p.kv=k.ptr; p.o=o.ptr;
     p.fq=fq; p.fk=fk; p.fo=fo;
@@ -218,8 +218,8 @@ inline args prepare(storage q,storage k,storage o,int fq,int fk,int fo,
             p.tk=tab.d[0];
             if (p.nk<0) p.nk=int(std::min<int64_t>(INT_MAX,int64_t(p.tk)*p.page));
         }
-        require(p.page>0 && p.nk>=0 && (k.matches({p.pages,p.page,576}) ||
-                k.matches({p.pages,p.page,1,576})),"expected cache [pages,P,(1),576]");
+        require(p.page>0 && p.nk>=0 && (k.matches({p.pages,p.page,width}) ||
+                k.matches({p.pages,p.page,1,width})),"invalid paged cache shape");
         if (!csr && !work) require(tab.rank==2 && tab.d[0]==p.b && int64_t(tab.d[1])*p.page>=p.nk &&
                 len.matches({p.b}) && (!p.nk || p.pages),"invalid page table, pool or lengths");
         p.shift=std::has_single_bit(unsigned(p.page)) ? std::countr_zero(unsigned(p.page)) : -1;

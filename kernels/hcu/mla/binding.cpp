@@ -4,6 +4,7 @@
 #include "kernel.cuh"
 #ifdef KITTENS_GFX938
 #include "fp8.cuh"
+#include "v40.cuh"
 #endif
 #include "pyutils/pyutils.cuh"
 
@@ -78,14 +79,22 @@ lse_layout order(const std::string& name) {
 }
 
 void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv,const obj& out,
-              const py::args& args,py::kwargs kw) {
+              const py::args& args,py::kwargs kw,const obj& qr={},const obj& kr={}) {
+    bool v40=bool(qr);
 #ifndef KITTENS_GFX938
+    (void)kr;
+    require(!v40,"MLA v4.0 requires gfx938");
     require(!fp8,"OCP FP8 MLA requires gfx938");
 #endif
     batch x{h};
-    int fq,fk,fo;
-    auto a=x.data(q,fq),b=x.data(kv,fk),c=x.data(out,fo);
-    require(fp8 ? fk>=2 && fo<=2 : fq<2 && fq==fk && fq==fo,"invalid MLA type combination");
+    int fq=0,fk=0,fo=0;
+    detail::storage a,b,c;
+    if (!v40) {
+        a=x.data(q,fq);
+        b=x.data(kv,fk);
+        c=x.data(out,fo);
+        require(fp8 ? fk>=2 && fo<=2 : fq<2 && fq==fk && fq==fo,"invalid MLA type combination");
+    }
     size_t i=0,used=0;
     auto get=[&](const char* key,bool positional=false) -> obj {
         if (positional && i<args.size()) return args[i++];
@@ -137,8 +146,20 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
         }
     }
     if (packed || csr) idx.max_q=integer("max_seqlen_q",true);
-    if (packed || paged || csr) idx.max_k=integer("max_seqlen_k",!csr || i<args.size());
+    if (packed || paged || csr)
+        idx.max_k=integer("max_seqlen_k",!csr || (i<args.size() &&
+                          (!v40 || PyLong_CheckExact(args[i].ptr()))));
     options opt{};
+#ifdef KITTENS_GFX938
+    detail::v40::inputs fields{};
+    if (v40) {
+        opt=defaults_v40();
+        if (work) idx.max_k=-1;
+        fields={x.tensor<kittens::fp8e4m3>(q,h.e4),x.tensor<kittens::bf16>(qr,h.bf),
+                x.tensor<kittens::fp8e4m3>(kv,h.e4),x.tensor<kittens::bf16>(kr,h.bf),
+                x.tensor<kittens::bf16>(out,h.bf),floats("attn_sink",true)};
+    }
+#endif
     opt.workspace=floats("workspace");
     opt.num_kv_splits=integer("num_kv_splits",false,0);
     if (obj v=get("lse_order");!v.is_none()) opt.lse_order=order(v.cast<std::string>());
@@ -171,6 +192,12 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
     opt.stream=kittens::py::current_stream(h.torch,q);
     {
         py::gil_scoped_release release;
+#ifdef KITTENS_GFX938
+        if (v40) {
+            if (work) detail::v40::work(fields,idx,ptr,items,split,logs,opt);
+            else detail::v40::csr(fields,idx,opt);
+        } else
+#endif
         if (work) detail::execute_work(a,b,c,fq,fk,fo,idx.table,idx.length,ptr,items,split,logs,opt,sc);
         else detail::execute(a,b,c,fq,fk,fo,idx,opt,sc);
     }
@@ -190,6 +217,16 @@ PYBIND11_MODULE(tk_mla,m) {
             dispatch(handles(owner),topology(j),fp8,q,kv,out,args,kw);
             return;
         },py::arg("q"),py::arg("kv"),py::arg("out"));
+    }
+    for (bool work:{false,true}) {
+        m.def(work ? "dispatch_mla_work_v40" : "dispatch_mla_paged_csr_v40",
+              [owner,work](const obj& q,const obj& qr,const obj& k,const obj& kr,const obj& out,
+                           const py::args& args,py::kwargs kw) {
+            dispatch(handles(owner),work ? topology::work_v32 : topology::paged_csr,
+                     false,q,k,out,args,kw,qr,kr);
+            return;
+        },py::arg("query_nope"),py::arg("query_rope"),py::arg("kv_nope"),
+          py::arg("kv_rope"),py::arg("out"));
     }
     m.def("split_workspace_floats",&split_workspace_floats,
           py::arg("active_tq"),py::arg("h"),py::arg("splits"));

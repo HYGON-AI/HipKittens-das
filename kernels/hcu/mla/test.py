@@ -484,7 +484,219 @@ def folded():
     print("PASS folded MTP, zero workers, infinite LSE and mixed keywords")
 
 
+def dequant_v40(x, rope):
+    # Reference observes only the specified payload and 14 exponent bytes.
+    raw = x.view(torch.uint8)
+    scales = (raw[..., 448:462].int() << 23).view(torch.float32).double()
+    data = x[..., :448].float().double().unflatten(-1, (14, 32))
+    return torch.cat(((data * scales[..., None]).flatten(-2), rope.double()), dim=-1)
+
+
+def v40_case(h, s, page, *, off=0, wide=False, paired=True, left=-1, bad=False):
+    guards = []
+
+    def alloc(shape, dtype):
+        x, check = guarded(shape, dtype, off)
+        guards.append(check)
+        return x
+
+    def make(shape):
+        x = alloc((*shape, 512), E4)
+        x.copy_((torch.randn(x.shape, device="cuda") * .25).to(E4))
+        b = x.view(torch.uint8)
+        b[..., 462:] = 0
+        if wide:
+            e = ints([0, 115, 116, 120, 125, 126, 127, 128, 129, 130, 132, 135, 139, 140])
+        else:
+            e = torch.randint(126, 129, (*shape, 14), device="cuda", dtype=torch.uint8)
+        if paired:
+            e = e[..., ::2].repeat_interleave(2, -1)
+        b[..., 448:462] = e
+        r = alloc((*shape, 64), BF)
+        r.normal_()
+        return x, r
+
+    # Empty query segment, an ordinary sequence and a sequence with no KV.
+    t = s + 1
+    q, qr = make((t, h))
+    pages = 5 if page > 1 else 67
+    k, kr = make((pages, page))
+    y, l = alloc((t + 3, h, 512), BF), alloc((t + 3, h), torch.float32)
+    tail = max(1, page - 5)
+    nk = (pages - 1) * page + tail
+    ids = ints([(3 * i + 1) % pages for i in range(pages)])
+    ids[1] = ids[0]
+    if bad:
+        ids[0], ids[2] = -1, pages + 1
+    lens = None if page == 1 else ints([0, tail, 0])
+    qi, ki = ints([0, 0, s, t]), ints([0, 0, pages, pages])
+    qn, rp = alloc((t + 3, h, 512), E4), alloc((t + 3, h, 64), BF)
+    qn[:t].copy_(q)
+    rp[:t].copy_(qr)
+    args = (qn, rp, k.unsqueeze(2), kr, y)
+    scale = 2. ** -30 if wide else 1. / math.sqrt(512.)
+    sink = torch.linspace(-3., 3., h, device="cuda")
+    sink[0], sink[-1] = -math.inf, 100.
+    ws = alloc((mla.split_workspace_floats(t + 3, h, 4),), torch.float32)
+    opt = dict(lse_order="token_major", lse=l, softmax_scale=scale, causal=True)
+    run = mla.dispatch_mla_paged_csr_v40
+
+    def reset():
+        y.fill_(math.nan)
+        l.fill_(math.nan)
+
+    def result():
+        assert y[t:].isnan().all() and l[t:].isnan().all()
+        assert not y[t-1].count_nonzero()
+        return y[:t].clone(), l[:t].clone()
+
+    def equal(v, ref):
+        for a, b in zip(v, ref):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    def csr(sc, count, trust=False):
+        reset()
+        run(*args, qi, ki, ids, s, kv_last_page_lens=lens, attn_sink=sc, **opt,
+            window_left=left, num_kv_splits=count, workspace=ws, trusted_device_pointers=trust)
+        return result()
+
+    def check(v, sc):
+        valid = (ids >= 0) & (ids < pages)
+        cache = dequant_v40(k, kr)[ids.clamp(0, pages-1).long()].flatten(0, 1)[:nk]
+        raw = dequant_v40(qn[:s], rp[:s]) @ cache.T * scale
+        stop = torch.arange(nk-s, nk, device="cuda")[:, None]
+        pos = torch.arange(nk, device="cuda")
+        mask = (pos <= stop) & valid.repeat_interleave(page)[:nk]
+        if left >= 0:
+            mask &= pos >= stop - left
+        raw.masked_fill_(~mask[:, None, :], -math.inf)
+        if sc is not None:
+            raw = torch.cat((raw, sc[None, :, None].expand(s, h, 1)), -1)
+        gold = torch.nan_to_num(raw.softmax(-1))[..., :nk] @ cache
+        expected = raw.logsumexp(-1)
+        rel = (v[0][:s].double()-gold).norm() / gold.norm().clamp_min(1.e-10)
+        assert rel < .009, (h, s, page, off, rel)
+        torch.testing.assert_close(v[1][:s].double(), expected, rtol=2.e-5, atol=2.e-5)
+        zero = torch.full_like(sink, -math.inf) if sc is None else sc
+        assert torch.equal(v[1][s], zero)
+
+    plain = csr(None, 1)
+    equal(csr(torch.full_like(sink, -math.inf), 1), plain)
+    check(plain, None)
+    one = csr(sink, 1)
+    many = csr(sink, 4)
+    check(one, sink)
+    check(many, sink)
+    for pad in (255, 127, None):
+        for data in (qn, k):
+            padding = data.view(torch.uint8)[..., 462:]
+            if pad is None:
+                padding.random_(0, 256)
+            else:
+                padding.fill_(pad)
+        equal(csr(sink, 4, True), many)
+    if left < 0:
+        ptr = ints([0, 0, 3])
+        # Two partial records plus one direct empty record in a single worker.
+        rem = nk - 2 * page
+        info = ints([[1, 0, 0, s, 0, 2, rem, 0], [1, s, 0, s, 2, pages, 0, 0],
+                     [2, -1, s, t, pages, pages, 0, 0]])
+        split = alloc((2, s, h, 512), torch.float32)
+        logs = alloc((2, s*h, 1), torch.float32)
+        reset()
+        mla.dispatch_mla_work_v40(*args, ids, lens, ptr, info, split, logs, sink, **opt)
+        mla.reduce_mla_work_splits(split, logs, y, ints([0, 2]), ints([0, s]), ints([0, s]),
+                                   lse=l, lse_order="token_major")
+        check(result(), sink)
+        info = ints([[1, -1, 0, s, 0, pages, 0, 0], [2, -1, s, t, pages, pages, 0, 0]])
+        reset()
+        mla.dispatch_mla_work_v40(*args, ids, lens, ints([0, 2]), info, attn_sink=sink, **opt)
+        check(result(), sink)
+    for guard in guards:
+        guard()
+    print("PASS v4.0 reference", h, s, page, off, wide, paired, left, bad)
+
+
+def v40():
+    run = mla.dispatch_mla_paged_csr_v40
+    work = mla.dispatch_mla_work_v40
+    if not NEW:
+        for f in (run, work):
+            try:
+                f(None, None, None, None, None)
+            except ValueError as ex:
+                assert "requires gfx938" in str(ex)
+            else:
+                raise AssertionError("unexpected v4.0 support")
+        print("PASS reject v4.0")
+        return
+    for h, s in ((128, 1), (64, 2), (32, 4), (16, 8), (64, 1), (32, 2), (16, 4), (16, 1)):
+        for p in (1, 24, 64):
+            v40_case(h, s, p, paired=p == 1)
+    v40_case(17, 3, 64, off=17, bad=True)
+    v40_case(5, 2, 1, wide=True, paired=False)
+    v40_case(32, 4, 64, wide=True, paired=False)
+    v40_case(17, 3, 64, bad=True, left=11)
+
+    # All real scores are zero. With a zero sink, each of the n+1 keys
+    # has the same probability. Distinct V slices expose partial PV bugs.
+    h, s = 64, 4
+    q = torch.zeros(s, h, 512, device="cuda").to(E4)
+    k = torch.ones(2, 64, 512, device="cuda").to(E4)
+    k.view(torch.uint8)[..., 448:462] = 127
+    qr = torch.zeros(s, h, 64, device="cuda", dtype=BF)
+    kr = torch.full((2, 64, 64), 2., device="cuda", dtype=BF)
+    y = torch.empty(s, h, 512, device="cuda", dtype=BF)
+    lse = torch.empty(h, s, device="cuda")
+    sink = torch.zeros(h, device="cuda")
+    tail, ki, ids = ints([64]), ints([0, 2]), ints([1, 0])
+    ws = torch.empty(mla.split_workspace_floats(s, h, 4), device="cuda")
+    qi = ints([0, s])
+    args = (q, qr, k, kr, y, qi, ki, ids, tail, s)
+
+    def call(splits):
+        run(*args, lse=lse, workspace=ws, num_kv_splits=splits, causal=True,
+            attn_sink=sink, trusted_device_pointers=True)
+
+    call(4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        call(4)
+    for count, last in ((2, 64), (1, 1), (0, 0), (2, 3), (2, 64)):
+        ki[1], tail[0] = count, last
+        n = max(0, (count - 1) * 64 + last)
+        call(1)
+        one, z = y.clone(), lse.clone()
+        call(4)
+        many, zz = y.clone(), lse.clone()
+        y.fill_(math.nan)
+        lse.fill_(math.nan)
+        graph.replay()
+        assert torch.equal(y, many) and torch.equal(lse, zz)
+        assert torch.equal(one, many)
+        torch.testing.assert_close(z, zz, rtol=1.e-6, atol=1.e-6)
+        for i in range(s):
+            u = max(0, n - s + i + 1)
+            ref = u / (u + 1)
+            assert (y[i, :, :448] == ref).all() and (y[i, :, 448:] == 2*ref).all()
+            assert (lse[:, i]-math.log1p(u)).abs().max() < 1.e-6
+    run(q, qr, k[:0], kr[:0], y, qi, ints([0, 0]), ids[:0], ints([0]), s, lse=lse)
+    assert not y.count_nonzero() and lse.isneginf().all()
+    checked(lambda: run(*args, attn_sink=sink[:-1]))
+    checked(lambda: run(*args, lse=lse, workspace=lse.flatten()))
+    checked(lambda: run(q.view(E5), *args[1:]))
+    checked(lambda: run(q, qr, k, kr, q.view(BF), *args[5:]))
+    if torch.cuda.device_count() > 1:
+        with torch.cuda.device(1):
+            call(1)
+            assert torch.cuda.current_device() == 1
+            checked(lambda: run(*args, attn_sink=sink.to("cuda:1")))
+            assert torch.cuda.current_device() == 1
+    print("PASS v4.0 sink once, split graph replay, empty, masked and device checks")
+
+
 def main():
+    v40()
     extremes()
     for dtype in (BF, FP):
         for paged in (False, True):

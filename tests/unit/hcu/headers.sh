@@ -28,6 +28,9 @@ if [[ $arch == gfx938 ]]; then
     echo '#include "kernels/hcu/mla/fp8.cuh"' > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent mla/fp8"
+    echo '#include "kernels/hcu/mla/v40.cuh"' > "$out/one.cpp"
+    "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
+    echo "PASS independent mla/v40"
     echo '#include "kernels/hcu/attn/fp8.cuh"' > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent attn/fp8"
@@ -53,7 +56,7 @@ if [[ $arch == gfx936 ]]; then tags+=(BAD_QUANT_FP8 BAD_INTEGER_STORE BAD_INTEGE
 if [[ $arch == gfx938 ]]; then
     tags+=(BAD_TRAIN_FP8 BAD_MOE_FP8 BAD_MLA_FP8_OUT BAD_FP8_ATTN_TYPE BAD_FP8_ROW BAD_FP8_COL BAD_FP8_SWAP BAD_FP8_SLICE BAD_FP8_K BAD_FP8_BF BAD_FP8_HF)
 else
-    tags+=(BAD_TRAIN_HEADER BAD_MOE_HEADER BAD_MLA_HEADER BAD_FP8_ATTN BAD_FP8_TARGET BAD_FP8_HEADER BAD_FP8_GEMM)
+    tags+=(BAD_TRAIN_HEADER BAD_MOE_HEADER BAD_MLA_HEADER BAD_MLA_V40 BAD_FP8_ATTN BAD_FP8_TARGET BAD_FP8_HEADER BAD_FP8_GEMM)
 fi
 for tag in "${tags[@]}"; do
     if "$HIPCXX" "$@" -D"$tag" -c tests/unit/hcu/headers.cpp -o "$out/$tag.o" >"$out/$tag.log" 2>&1; then
@@ -64,6 +67,7 @@ for tag in "${tags[@]}"; do
         BAD_TRAIN_*) expected="no matching function for call" ;;
         BAD_MOE_HEADER) expected="OCP FP8 MoE requires KITTENS_GFX938" ;;
         BAD_MOE_*) expected="no matching function for call" ;;
+        BAD_MLA_V40) expected="MLA v4.0 requires KITTENS_GFX938" ;;
         BAD_MLA_HEADER) expected="OCP FP8 MLA requires KITTENS_GFX938" ;;
         BAD_MLA_*) expected="no matching function for call" ;;
         BAD_ATTN_BWD_*) expected="no matching function for call" ;;

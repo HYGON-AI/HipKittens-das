@@ -418,6 +418,26 @@ tk_mla.dispatch_mla_paged_csr(q[:, 0], kv, out[:, 0], ptr, ptr*2, pages.flatten(
 
 `tk_mla.reduce_mla_work_splits(split_output, split_lse, out, reduce_indptr, reduce_final_map, reduce_partial_map)` 对应 `hk_mla::reduce_work_splits`。每个 int32 `reduce_final_map[tiles,2]` 记录给出最终查询起止位置，`reduce_indptr[tiles+1]` 指向 `reduce_partial_map` 中各分片的首行。按表序用 LSE 加权归并，可传 `lse`、`lse_order` 和 `trusted_device_pointers`。空归并槽保留直出值，非空槽内负无穷分片权重为零。若多片 LSE 同为正无穷，则只对这些分片等权归并，最终 LSE 为正无穷。E4M3FN 归并输出可传 `out_scale`，只在最终写回时编码。
 
+### gfx938 MLA v4.0
+
+[纯指针头文件](kernels/hcu/mla/v40.cuh) 提供 `launch_paged_csr_v40` 与 `launch_work_v40`。仅支持 gfx938，gfx936 在编译和 Python 调用时均拒绝。以下两种调度共享前五个实参，均使用预分配输出。
+
+```python
+tk_mla.dispatch_mla_paged_csr_v40(query_nope, query_rope, kv_nope, kv_rope, out,
+    qo_indptr, kv_indptr, kv_page_indices, kv_last_page_lens, max_seqlen_q,
+    max_seqlen_k=-1, attn_sink=sink, causal=True, lse=lse, lse_order="token_major",
+    workspace=workspace, num_kv_splits=4)
+tk_mla.dispatch_mla_work_v40(query_nope, query_rope, kv_nope, kv_rope, out,
+    kv_page_indices, kv_last_page_lens, work_indptr, work_info_set,
+    split_output, split_lse, attn_sink=sink, causal=True, lse=lse, lse_order="token_major")
+```
+
+- 连续查询分别为 `float8_e4m3fn[T,H,512]`、`bfloat16[T,H,64]`。两个 KV 缓冲使用对应类型，形状分别为 `[pages,P,512]`、`[pages,P,64]`，各自可在末维前保留单头维。输出为 `bfloat16[T,H,512]`，两种 LSE 顺序和前缀容量规则同上。
+- 每条 512 B NoPE 记录在前 448 B 存放 OCP E4M3FN，接着 14 B 按原始字节存放 E8M0 指数，每 32 元素读取一个。指数 0 表示零，255 表示正无穷，其余表示 `2^(B-127)`。64 元素共用比例时重复写两个相邻指数。最后 50 B 无需初始化。建议数据与反量化结果有限，非有限输入按照浮点运算传播。
+- 解量化 NoPE 与 64 维 BF16 RoPE 拼成 512 维向量。点积和加权值均包括 RoPE。默认比例为 `1/sqrt(512)`，Python 可传 `softmax_scale`。C++ 显式传选项时用 `auto opt = hk_mla::defaults_v40();` 初始化，随后可覆盖 `opt.scale`。直接传入通用 `options{}` 会保留 v3.2 的 `1/24`。
+- `attn_sink` 可省略或为连续 `float32[H]`。每头增加一个零值虚拟键，给定的有限 logit 不再乘比例，负无穷关闭该头的虚拟键。没有可见键时输出为零，LSE 为该 logit，关闭时为负无穷。CSR 只在末片折入一次。工作表直出或在 `kv_offset == 0` 的唯一尾片折入，空片也遵守该规则。调用方须为每条被归并的查询提供恰好一个尾片，然后用 `reduce_mla_work_splits` 按 v3.2 映射归并。
+- CSR 支持因果、滑窗和外部工作区图捕获。持久化调度沿用 32 B 记录、折叠的 FP32 分片缓冲和因果偏移，分片由表指定，不另接工作区或滑窗。两者均支持受托指针选项。非对齐、小头数、非二次幂页长或短缓存上界有流式路径。
+
 ## MoE 路由与分段 GEMM
 
 `make standalone` 构建 `moe`，`make python` 构建 `tk_moe.so`。两个入口均在当前设备上异步执行，调用方预分配互不重叠的输出。以下示例依次执行路由、按专家重排、融合 Gate/Up、下投影和加权归并。
