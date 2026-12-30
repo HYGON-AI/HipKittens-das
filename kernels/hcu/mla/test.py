@@ -617,6 +617,77 @@ def v40_case(h, s, page, *, off=0, wide=False, paired=True, left=-1, bad=False):
     print("PASS v4.0 reference", h, s, page, off, wide, paired, left, bad)
 
 
+def v40_contract():
+    run = mla.dispatch_mla_paged_csr_v40
+    work = mla.dispatch_mla_work_v40
+    for h, s in ((5, 2), (16, 1), (128, 1), (64, 2)):
+        n = 64
+        q = torch.zeros(s, h, 512, device="cuda").to(E4)
+        k = torch.ones(n, 1, 512, device="cuda").to(E4)
+        k.view(torch.uint8)[..., 448:462] = 127
+        r = torch.zeros(s, h, 64, device="cuda", dtype=BF)
+        v = torch.ones(n, 1, 64, device="cuda", dtype=BF)
+        o = torch.empty(s, h, 512, device="cuda", dtype=BF)
+        l = torch.empty(s, h, device="cuda")
+        a, b, ids = ints([0, s]), ints([0, n]), ints(range(n))
+        sink = torch.zeros(h, device="cuda")
+        buf = torch.empty(mla.split_workspace_floats(s, h, 4), device="cuda")
+        opts = dict(lse=l, lse_order="token_major")
+        args = (q, r, k, v, o, a, b, ids)
+
+        def call(*tail, splits=1, **kw):
+            o.fill_(math.nan)
+            l.fill_(math.nan)
+            run(*args, *tail, num_kv_splits=splits, workspace=buf, **opts, **kw)
+            return o.clone(), l.clone()
+
+        ref = call(None, s, n, sink)
+        assert (ref[0] == n/(n+1)).all()
+        for actual in (call(None, s, None, sink), call(None, s, sink),
+                       call(s, None, sink, kv_last_page_lens=None),
+                       call(s, n, sink, kv_last_page_lens=None),
+                       call(s, sink, kv_last_page_lens=None),
+                       call(s, kv_last_page_lens=None, max_seqlen_k=None, attn_sink=sink)):
+            assert all(torch.equal(x, y) for x, y in zip(actual, ref))
+        plain = call(None, s, None)
+        assert (plain[0] == 1).all()
+        assert all(torch.equal(x, y) for x, y in zip(plain, call(s, kv_last_page_lens=None)))
+        checked(lambda: call(None, s, None, sink, max_seqlen_k=n))
+        checked(lambda: call(None, s, 2**34, sink))
+
+        sink[0], sink[2], sink[3] = -math.inf, math.inf, math.nan
+        ptr = ints([0, 2] + [2]*40)
+        info = ints([[0, 0, 0, s, 0, 32, 32, 0], [0, s, 0, s, 32, n, 0, 0]])
+        split = torch.empty(2, s*h, 512, device="cuda")
+        logs = torch.empty(2, s, h, device="cuda")
+
+        def check():
+            assert (o[:, 0] == 1).all() and (o[:, 1] == n/(n+1)).all()
+            assert (l[:, 0]-math.log(n)).abs().max() < 1.e-6
+            assert (l[:, 1]-math.log1p(n)).abs().max() < 1.e-6
+            assert not o[:, 2].count_nonzero() and l[:, 2].isposinf().all()
+            assert o[:, 3].isnan().all() and l[:, 3].isnan().all()
+
+        for count in (1, 4):
+            call(s, None, sink, splits=count)
+            check()
+        o.zero_()
+        l.zero_()
+        work(q, r, k, v, o, ids, None, ptr, info, split, logs, sink, **opts)
+        assert logs[0].isfinite().all() and logs[1, :, 3].isnan().all()
+        # The poisoned partial may occur before a finite partial.
+        for mapping in ([0, s], [s, 0]):
+            mla.reduce_mla_work_splits(split, logs, o, ints([0, 2]), a, ints(mapping), **opts)
+            check()
+        # Finite BF16 inputs with a positive overflowing dot and an infinite sink.
+        r.fill_(2.**100)
+        v.fill_(2.**36)
+        call(s, None, sink)
+        assert (o[:, 2, :448] == n/(n+1)).all() and l[:, 2].isposinf().all()
+        assert o[:, 2].isfinite().all()
+    print("PASS v4.0 optional bounds, NaN propagation and infinite sinks")
+
+
 def v40():
     run = mla.dispatch_mla_paged_csr_v40
     work = mla.dispatch_mla_work_v40
@@ -630,6 +701,7 @@ def v40():
                 raise AssertionError("unexpected v4.0 support")
         print("PASS reject v4.0")
         return
+    v40_contract()
     for h, s in ((128, 1), (64, 2), (32, 4), (16, 8), (64, 1), (32, 2), (16, 4), (16, 1)):
         for p in (1, 24, 64):
             v40_case(h, s, p, paired=p == 1)

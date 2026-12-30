@@ -59,6 +59,7 @@ __device__ inline duplet raw(const byte* src) {
 // A sink is a zero value with one unscaled logit. Fold it after reducing
 // the real denominator, so a four-way lane sum cannot replicate the sink.
 __device__ inline float normalize(float top,float sum,float sink,float& lse) {
+    if (__builtin_isnan(sink)) { lse=sink; return sink; }
     float a=1.f;
     if (sink!=-INFINITY) {
         float m=__builtin_fmaxf(top,sink),w;

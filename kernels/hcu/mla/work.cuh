@@ -167,6 +167,10 @@ __global__ __launch_bounds__(512/V) void reduce_work(args p,partials src,const i
             size_t row=size_t(off+(q-qs))*p.h+head;
             float z=src.logs[row];
             if (z==-INFINITY) continue;
+#ifdef KITTENS_GFX938
+            // A NaN sink on one partial must survive maxNum in the merge.
+            if (__builtin_isnan(z)) den=z;
+#endif
             float m=__builtin_fmaxf(top,z),a,w;
             weights(top,z,m,a,w);
             pack v;

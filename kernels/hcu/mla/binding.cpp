@@ -102,9 +102,9 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
         if (positional) throw py::value_error(std::string("missing ")+key);
         return py::none();
     };
-    auto integer=[&](const char* key,bool required=false,int fallback=-1) {
+    auto integer=[&](const char* key,bool required=false,int fallback=-1,bool nullable=false) {
         obj v=get(key,required);
-        if (!required && v.is_none()) return fallback;
+        if ((!required || nullable) && v.is_none()) return fallback;
         require(PyLong_CheckExact(v.ptr()),"expected integer bound");
         auto n=v.cast<int64_t>();
         require(n>=INT_MIN && n<=INT_MAX,"bound out of range");
@@ -148,7 +148,7 @@ void dispatch(const Handles& h,topology mode,bool fp8,const obj& q,const obj& kv
     if (packed || csr) idx.max_q=integer("max_seqlen_q",true);
     if (packed || paged || csr)
         idx.max_k=integer("max_seqlen_k",!csr || (i<args.size() &&
-                          (!v40 || PyLong_CheckExact(args[i].ptr()))));
+                          (!v40 || args[i].is_none() || PyLong_CheckExact(args[i].ptr()))),-1,csr);
     options opt{};
 #ifdef KITTENS_GFX938
     detail::v40::inputs fields{};
