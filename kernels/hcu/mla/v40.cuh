@@ -379,14 +379,16 @@ __global__ __launch_bounds__(I ? 256 : 64,1) void forward(args p,extra x) {
 template<int I>
 __global__ __launch_bounds__(I ? 256 : 64,1) void persistent(args p,extra x,const int* indptr,
                                                   const int* info,int works,partials dst) {
-    // These bases survive the entire persistent loop. Keep them in vector
-    // registers so scalar page lookups and prefetches fit alongside the loop.
+    // Keep the page metadata in vector registers across work items.
+    // Two head tiles already carry 64 output registers. Leave the uniform
+    // tensor bases to the scalar allocator in that specialization.
     auto pin=[&]() {
         asm volatile("" : "+v"(p.page), "+v"(p.scale), "+v"(p.b), "+v"(p.hi));
-        asm volatile("" : "+v"(p.q), "+v"(p.kv), "+v"(p.o), "+v"(p.lse),
-                          "+v"(p.length), "+v"(p.table), "+v"(dst.values), "+v"(dst.logs),
+        asm volatile("" : "+v"(p.length), "+v"(p.table), "+v"(dst.values), "+v"(dst.logs),
                           "+v"(info), "+v"(p.tq), "+v"(p.h), "+v"(p.tk), "+v"(p.pages));
-        asm volatile("" : "+v"(x.qr), "+v"(x.kr), "+v"(x.sink));
+        if constexpr (I!=2)
+            asm volatile("" : "+v"(p.q), "+v"(p.kv), "+v"(p.o), "+v"(p.lse),
+                              "+v"(x.qr), "+v"(x.kr), "+v"(x.sink));
         p.fo=0;
     };
     pin();
