@@ -39,7 +39,29 @@ make -j4 headers unit standalone
 "build/$HCU_ARCH/gemm"
 "build/$HCU_ARCH/gemm_fp16"
 "build/$HCU_ARCH/ops"
+"build/$HCU_ARCH/bridge"
 ```
+
+## 用 HIP_KITTENS_DAS_DIR 从外部工程调用
+
+将环境变量 `HIP_KITTENS_DAS_DIR` 指向本仓检出根目录。外部翻译单元包含 [kernels/hcu/bridge/aiter.cuh](kernels/hcu/bridge/aiter.cuh)，也可以按需包含 [MLA](kernels/hcu/bridge/mla.cuh)、[MoE](kernels/hcu/bridge/moe.cuh) 或[训练](kernels/hcu/bridge/train.cuh) 入口。以下示例在外部工程编译调用方自己的 `adapter.cpp`，构建本仓的 `bridge` 示例仍只需 `make standalone`。
+
+```bash
+: "${HIP_KITTENS_DAS_DIR:?}" "${HCU_ARCH:?}"
+case "$HCU_ARCH" in gfx936|gfx938) ;; *) exit 2 ;; esac
+hipcc -x hip -std=c++20 -O3 -Wall -Wextra -fPIC -c adapter.cpp \
+  --offload-arch="$HCU_ARCH" -DKITTENS_HCU -D"KITTENS_${HCU_ARCH^^}" \
+  -I"$HIP_KITTENS_DAS_DIR/include" -I"$HIP_KITTENS_DAS_DIR" \
+  -fno-gpu-flush-denormals-to-zero -o adapter.o
+```
+
+外部包装器定义类型映射，再用 `hk_bridge::tensor(x, map)` 借用张量。见[可独立运行的类型映射、流与交叉熵示例](kernels/hcu/bridge/standalone.cpp)。[描述符](kernels/hcu/bridge/tensor.cuh) 读取 `data_ptr()`、`size(i)`、`stride(i)`、`dim()`、`numel()`、`is_contiguous()`、`device_id` 和 `dtype()`。映射器按外部枚举名字返回 `hk_bridge::dtype`，未知类型须拒绝。只有一个 FP8 枚举时由调用方另行指定 OCP E4M3FN 或 E5M2 编码，不接受 FNUZ。默认构造的描述符表示省略可选参数。张量形状与步长按元素计，通常要求连续，交叉熵允许行跨距。描述符不持有内存，重用时形状、步长和地址须稳定，底层存储须活到流执行完毕。
+
+- `hk_bridge::context{stream, false}` 使用传入的 HIP 流，默认检查分配范围和设备归属。只有已经核验真实分配范围及设备的托管张量才可开启 `trusted_device_pointers`，仍检查形状、对齐、别名和流归属。包装器负责把框架当前流传入并在退出时恢复框架线程局部状态。跨卡调用结束后恢复原设备。
+- `hk_bridge::attention` 的 `v32<T>()` 使用 CSR 页表。传 `work_indptr` 和 `work_info` 切换至持久化调度，分片缓冲直接交给 `reduce_work_splits<T>`。默认 LSE 为 token 优先。CSR 捕获多分片图时传入 `workspace` 和 `num_kv_splits`。仅 `gfx938` 提供 `v32_fp8<Q,K,O>()` 和 `v40()`，后者另传两个 RoPE 缓冲与可选 `sink`。
+- `topk`、`permute`、`grouped_gemm`、`unpermute` 保持 MoE 的稳定重排和分组缩放契约。`cross_entropy` 和 `cross_entropy_backward` 接受显式标签类型。`gfx938` 还提供 `quantize_transpose_fp8`。
+
+使用 `torch_exclude=True` 时，外部 JIT 负责引入运行时自己的张量与流定义。核对生成的最终编译命令，保留 `-fno-gpu-flush-denormals-to-zero` 以保存极小的非零梯度、路由权重和解量化值。DTK 26.04.1 与 26.10 的 `hipcc` 不接受 `-mllvm -amdgpu-coerce-illegal-types=1`，该选项仅用于支持它的 `aicc`。用 `aicc` 编译本桥接单元时添加 `--gpu-max-threads-per-block=512`，显式声明的 1024 线程直方图核保留原上限。DTK 26.10 的 `gfx936` 目标另加 `-mcode-object-version=5 -fno-slp-vectorize`。这些标志只作用于桥接翻译单元，切换编译器后重新核查资源和精度。
 
 ## Python 调用
 
@@ -382,12 +404,61 @@ Python 的 `dispatch_mla` 和 C++ 的 `hk_mla::launch` 均以 `q, kv, out` 开�
 | `_varlen` | [Tq,H,576] | [Tk,(1),576] | `cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k` |
 | `_paged` | [B,Nq,H,576] | [blocks,P,(1),576] | `block_table, seqlens_k, max_seqlen_k` |
 | `_paged_varlen` | [Tq,H,576] | [blocks,P,(1),576] | `cu_seqlens_q, block_table, seqlens_k, max_seqlen_q, max_seqlen_k` |
+| `_paged_csr` | [Tq,H,576] | [pages,P,(1),576] | `qo_indptr, kv_indptr, kv_page_indices, kv_last_page_lens, max_seqlen_q, max_seqlen_k=-1` |
+| `_work_v32` | [Tq,H,576] | [pages,P,(1),576] | `kv_page_indices, kv_last_page_lens, work_indptr, work_info_set, split_output, split_lse` |
 
 - 两种架构都支持同型 BF16 或 FP16 输入与输出，H 和 P 为任意正整数。P 为 1 时可直接使用三维 token 池。张量须在同一设备、自然对齐且连续，页表允许单位列步长且行步长不小于列数。写入区域与其他张量不得重叠。各维和展平的有效查询行数上界须适合有符号 32 位索引，地址计算采用 64 位。
 - 前缀是设备上的 int32 [B+1]，从 0 开始非递减，每段不超过对应长度上界。可含空段，Tq 必须为正。允许预分配 `cu_seqlens_q[B] <= Tq`、`cu_seqlens_k[B] <= Tk`。不读取未用的输入尾部，不写入查询终值之后的输出和 LSE，LSE 的行步长仍为 Tq。页表为 int32 [B,cols]，长度为 int32 [B]，均由调用方保证与所给上界一致。上界不超过页表容量。越界页号对应的列被屏蔽。核内解析前缀和页表，无主机回读。
 - 可选关键字包括 `softmax_scale`（别名 `scale`，默认 1/24，须有限）、`causal`、`window_left`、`window_right`、`lse`。稠密位置中心为查询下标加 `causal_offset`（默认 0），其他模式按实际段长加 `nk - nq`。窗口两端均含边界，负半径表示无界，因果模式将右半径设为 0。LSE 使用自然对数和 FP32，稠密查询为 [B,H,Nq] 或 [B,H,1,Nq]，变长查询为 [H,Tq]。空 KV 或全掩码行写零，LSE 写负无穷。
-- C++ 用 `hk_mla::view<T>{ptr,{...}}` 传入形状，页表可另传行步长（元素数）。末尾可传 `hk_mla::options`，包括流、缩放和掩码。Python 写入预分配输出并使用当前流。长上下文可按片序归并 FP32 结果与 LSE，分片数受单槽 16 MiB 限制。图捕获时只发射一个核，浮点归约顺序变化可能影响末位。
-- 仅 gfx938 提供 [OCP FP8](kernels/hcu/mla/fp8.cuh)，在上述名称末尾再加 `_fp8`。KV 支持 E4M3FN 和 E5M2，拒绝 FNUZ。Python 用 FP32 设备张量 `kv_scale` [1] 乘键，`v_scale` [1] 乘值，后者默认复用前者。BF16 或 FP16 查询省略 `q_scale`，两种 FP8 查询须传 `q_scale` [1] 或 [H]。BF16 和 FP16 输出省略 `out_scale`，E4M3FN 输出须传 [1] 或 [H]，先除以比例再饱和编码。对齐的分块路径在写入 LDS 时展开 FP8，点积使用查询类型（FP8 查询展开为 FP16）。FP8 输出和仅满足 8 字节对齐的 FP8 查询矩阵路径保留原生 FP8 点积。调用方保证比例为正且有限，输入及缩放后的分数可用有限值表示。C++ 在选项之前传 `hk_mla::scales{kv,q,v,out}`，省略项用空视图。
+- C++ 用 `hk_mla::view<T>{ptr,{...}}` 传入形状，页表可另传行步长（元素数）。末尾可传 `hk_mla::options`，包括流、缩放和掩码。Python 写入预分配输出并使用当前流。长上下文可按片序归并 FP32 结果与 LSE，分片数受单槽 16 MiB 限制。未传工作区时，图捕获只发射一个核，浮点归约顺序变化可能影响末位。
+- 仅 gfx938 提供 [OCP FP8](kernels/hcu/mla/fp8.cuh)，在上述名称末尾再加 `_fp8`。KV 支持 E4M3FN 和 E5M2，拒绝 FNUZ。Python 用 FP32 设备张量 `kv_scale` [1] 乘键，`v_scale` [1] 乘值，后者默认复用前者。BF16 或 FP16 查询省略 `q_scale`，两种 FP8 查询可传 `q_scale` [1] 或 [H]。BF16 和 FP16 输出省略 `out_scale`，E4M3FN 输出可传 [1] 或 [H]，先除以比例再饱和编码。对齐的分块路径在写入 LDS 时展开 FP8，点积使用查询类型（FP8 查询展开为 FP16）。FP8 输出和仅满足 8 字节对齐的 FP8 查询矩阵路径保留原生 FP8 点积。调用方保证比例为正且有限，输入及缩放后的分数可用有限值表示。C++ 在选项之前传 `hk_mla::scales{kv,q,v,out}`，省略项用空视图。空的查询、键和输出比例均取 1，空的值比例沿用键比例。
+
+### CSR 分页与外部工作区
+
+`qo_indptr` 和 `kv_indptr` 是从 0 开始的非递减 int32 前缀，分别按查询和页计数。后者索引连续 int32 页号数组 `kv_page_indices`，允许复用页和空数组。每段有 `L` 页时，实际长度为 `L == 0 ? 0 : (L-1)*P + kv_last_page_lens[b]`。非空段的末页长度在 1 到 P 之间。P 为 1 时可用 `None` 或 C++ 空视图省去末页长度。非法页段按空段处理，非法页号只屏蔽该页。非负 `max_seqlen_k` 截断可见长度。负值采用页号容量乘 P 作为安全上界，以每批平均容量估算分片，均无需回读设备。
+
+```python
+# 复用上例的 q、kv、out 和 pages，两个查询各有两页。
+ptr = torch.arange(3, device=q.device, dtype=torch.int32)
+tail = torch.full((2,), 64, device=q.device, dtype=torch.int32)
+logs = torch.empty(2, 16, device=q.device)
+ws = torch.empty(tk_mla.split_workspace_floats(2, 16, 2), device=q.device)
+tk_mla.dispatch_mla_paged_csr(q[:, 0], kv, out[:, 0], ptr, ptr*2, pages.flatten(),
+                             tail, 1, lse=logs, lse_order="token_major",
+                             workspace=ws, num_kv_splits=2, causal=True)
+```
+
+- `lse_order` 默认 `"head_major"`。选 `"token_major"` 时打包查询使用 [Tq,H]、[Tq,1,H] 或 [Tq,1,H,1]，四维查询使用 [B,Nq,H] 或 [B,Nq,H,1]。C++ 枚举为 `hk_mla::lse_layout`。
+- `num_kv_splits` 为 0 时自动选取，正数按 64 和容量封顶，至少 1 片。`split_workspace_floats(active_tq,h,splits)` 返回三者乘积的 513 倍，`split_workspace_bytes` 返回字节数。打包查询用 `active_tq = min(Tq, B * max_seqlen_q)`，四维用 `B * Nq`。传入一维 FP32 `workspace` 后不使用内部池。多片时图捕获包含计算核与归并核。调用方须在流完成前保持缓冲有效，图重放期间固定其地址，并发流不得复用同一区域。
+- `trusted_device_pointers` 默认关闭。仅当调用方保证同设备、分配范围和生命周期时才启用。此选项略过逐地址设备属性与分配边界查询，保留形状、对齐、输出不重叠与流检查。Python 的张量子类仍走完整校验。
+
+### v3.2 持久化调度
+
+[work.cuh](kernels/hcu/mla/work.cuh) 接收 int32 工作前缀 `work_indptr[workers+1]` 和 `work_info_set[works,8]`（也可展平）。每个工作者按前缀顺序遍历 32 字节记录。长度为 1 的前缀表示零个工作者，仍执行参数校验。工作者内按 16 或 32 个头分组并行，各组只写自己的头区间。字段依次为 `batch_idx, partial_qo_loc, qo_start, qo_end, kv_start, kv_end, kv_offset, padding`。两段区间均为左闭右开，查询下标和页号数组下标均为全局位置。`kv_offset` 为本片之后的词元数，只有末片使用末页长度。因果模式下第 `i` 个查询再从片尾屏蔽 `max(0, qo_end-qo_start-1-i-kv_offset)` 个词元。此入口由工作表决定分片，不接受窗口、工作区或显式分片数。
+
+`partial_qo_loc < 0` 时直写最终结果，全部直出时可省略两个分片缓冲。否则按词元计的起始位置写入已归一化的 FP32 输出与自然对数 LSE。每槽打包 M 个查询时，连续的 `split_output` 可用 [S,M*H,512] 或 [S,M,H,512]，`split_lse` 可用 [S,M*H] 或 [S,M,H]，也可在任一种 LSE 形状末尾追加长度为 1 的维度。两者共享 S 和 M，M 为正，S*M 不超过 `INT_MAX`。M=1 即单步布局。调用方保证并发写入的行互斥，且归并只引用已生成的分片。
+
+`tk_mla.reduce_mla_work_splits(split_output, split_lse, out, reduce_indptr, reduce_final_map, reduce_partial_map)` 对应 `hk_mla::reduce_work_splits`。每个 int32 `reduce_final_map[tiles,2]` 记录给出最终查询起止位置，`reduce_indptr[tiles+1]` 指向 `reduce_partial_map` 中各分片的首行。按表序用 LSE 加权归并，可传 `lse`、`lse_order` 和 `trusted_device_pointers`。空归并槽保留直出值，非空槽内负无穷分片权重为零。若多片 LSE 同为正无穷，则只对这些分片等权归并，最终 LSE 为正无穷。E4M3FN 归并输出可传 `out_scale`，只在最终写回时编码。
+
+### gfx938 MLA v4.0
+
+[纯指针头文件](kernels/hcu/mla/v40.cuh) 提供 `launch_paged_csr_v40` 与 `launch_work_v40`。仅支持 gfx938，gfx936 在编译和 Python 调用时均拒绝。以下两种调度共享前五个实参，均使用预分配输出。
+
+```python
+tk_mla.dispatch_mla_paged_csr_v40(query_nope, query_rope, kv_nope, kv_rope, out,
+    qo_indptr, kv_indptr, kv_page_indices, kv_last_page_lens, max_seqlen_q,
+    max_seqlen_k=-1, attn_sink=sink, causal=True, lse=lse, lse_order="token_major",
+    workspace=workspace, num_kv_splits=4)
+tk_mla.dispatch_mla_work_v40(query_nope, query_rope, kv_nope, kv_rope, out,
+    kv_page_indices, kv_last_page_lens, work_indptr, work_info_set,
+    split_output, split_lse, attn_sink=sink, causal=True, lse=lse, lse_order="token_major")
+```
+
+- 连续查询分别为 `float8_e4m3fn[T,H,512]`、`bfloat16[T,H,64]`。两个 KV 缓冲使用对应类型，形状分别为 `[pages,P,512]`、`[pages,P,64]`，各自可在末维前保留单头维。输出为 `bfloat16[T,H,512]`，两种 LSE 顺序和前缀容量规则同上。
+- 每条 512 B NoPE 记录在前 448 B 存放 OCP E4M3FN，接着 14 B 按原始字节存放 E8M0 指数，每 32 元素读取一个。指数 0 表示零，255 表示正无穷，其余表示 `2^(B-127)`。64 元素共用比例时重复写两个相邻指数。最后 50 B 无需初始化。建议数据与反量化结果有限，非有限输入按照浮点运算传播。
+- 解量化 NoPE 与 64 维 BF16 RoPE 拼成 512 维向量。点积和加权值均包括 RoPE。默认比例为 `1/sqrt(512)`，Python 可传 `softmax_scale`。C++ 显式传选项时用 `auto opt = hk_mla::defaults_v40();` 初始化，随后可覆盖 `opt.scale`。直接传入通用 `options{}` 会保留 v3.2 的 `1/24`。
+- `attn_sink` 可省略或为连续 `float32[H]`。每头增加一个零值虚拟键，给定的 logit 不再乘比例，负无穷关闭该头的虚拟键。正无穷在真实分数有限时使输出为零且 LSE 为正无穷，NaN 传播到该头的输出与 LSE。没有可见键时输出为零，LSE 为该 logit，关闭时为负无穷。CSR 只在末片折入一次。工作表直出或在 `kv_offset == 0` 的唯一尾片折入，空片也遵守该规则。调用方须为每条被归并的查询提供恰好一个尾片，然后用 `reduce_mla_work_splits` 按 v3.2 映射归并。
+- CSR 支持因果、滑窗和外部工作区图捕获。位置参数 `max_seqlen_k` 可用 `None` 表示自动上界，也可直接省略并传入 sink 张量。持久化调度沿用 32 B 记录、折叠的 FP32 分片缓冲和因果偏移，分片由表指定，不另接工作区或滑窗。两者均支持受托指针选项。非对齐、小头数、非二次幂页长或短缓存上界有流式路径。
 
 ## MoE 路由与分段 GEMM
 

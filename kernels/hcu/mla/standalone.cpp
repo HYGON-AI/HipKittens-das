@@ -4,6 +4,7 @@
 #include "kernel.cuh"
 #ifdef KITTENS_GFX938
 #include "fp8.cuh"
+#include "v40.cuh"
 #endif
 #include "tests/common/test.hpp"
 
@@ -78,6 +79,17 @@ void compressed() {
     launch_fp8(view<E>{q.ptr,{1,1,16,576}},view<E>{kv.ptr,{1,513,1,576}},
                view<half>{y.ptr,{1,1,16,512}},scales{one,one});
     for (auto x:y.read()) if (test::expand(x)!=.5f) throw std::runtime_error("FP8 value scale");
+    buffer<int> prefix(vector<int>{0,1}),page(vector<int>{0}),last(vector<int>{513});
+    buffer<int> info(vector<int>{0,-1,0,1,0,1,0,0});
+    view<int> ind{prefix.ptr,{2}},ix{page.ptr,{1}},tail{last.ptr,{1}};
+    view<E> a{q.ptr,{1,16,576}},b{kv.ptr,{1,513,576}};
+    view<half> o{y.ptr,{1,16,512}};
+    launch_paged_csr_fp8(a,b,o,ind,ind,ix,tail,1);
+    for (auto x:y.read()) if (test::expand(x)!=1.f) throw std::runtime_error("implicit scale");
+    HK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(half)));
+    launch_work_v32_fp8(a,b,o,ix,tail,ind,{info.ptr,{8}});
+    for (auto x:y.read()) if (test::expand(x)!=1.f) throw std::runtime_error("FP8 work");
+    return;
     return;
 }
 #endif
@@ -111,6 +123,153 @@ template<class T> void capacity(int cap,int bound) {
     }
 }
 
+template<class T> void external() {
+    constexpr int h=16,p=64,s=3;
+    constexpr int n=2*h;
+    buffer<T> q(vector<T>(n*576,T(0.f))),kv(vector<T>(p*3*576,T(2.f))),o(n*512);
+    buffer<int> qo(vector<int>{0,2}),ki(vector<int>{0,3}),pages(vector<int>{2,0,2});
+    buffer<int> lens(vector<int>{1}),wi(vector<int>{0,0,2});
+    buffer<int> work(vector<int>{0,0,0,2,0,2,1,0, 0,2,0,2,2,3,0,0});
+    buffer<int> red(vector<int>{0,2}),map(vector<int>{0,2});
+    buffer<float> l(n),split(4*h*512),logs(4*h);
+    size_t capacity=split_workspace_floats(2,h,s);
+    buffer<float> ws(vector<float>(capacity+2,-17.f));
+    view<T> a{q.ptr,{2,h,576}},b{kv.ptr,{3,p,576}},out{o.ptr,{2,h,512}};
+    view<int> ids{pages.ptr,{3}},last{lens.ptr,{1}};
+    options opt;
+    opt.causal=true;
+    opt.lse_order=lse_layout::token_major;
+    opt.lse={l.ptr,{2,h}};
+    opt.workspace={ws.ptr+1,{int64_t(capacity)}};
+    opt.num_kv_splits=100; // Explicitly capped to the caller's three slices.
+    HK_CHECK(hipStreamCreateWithFlags(&opt.stream,hipStreamNonBlocking));
+    auto run=[&]() {
+        launch_paged_csr(a,b,out,{qo.ptr,{2}},{ki.ptr,{2}},ids,last,2,-1,opt);
+        return;
+    };
+    run();
+    test::finish();
+    auto reference=o.read();
+    auto reference_lse=l.read();
+    auto check=[&](bool replay=true) {
+        auto y=o.read();
+        auto z=l.read();
+        for (int i=0;i<n;++i) {
+            if (!(std::abs(z[i]-std::log(float(128+i/h)))<=1.e-5f) ||
+                (replay && z[i]!=reference_lse[i])) {
+                std::cerr<<"row="<<i<<" replay="<<replay<<" z="<<z[i]<<" ref="<<reference_lse[i]<<'\n';
+                throw std::runtime_error("CSR LSE");
+            }
+            for (int j=0;j<512;++j)
+                if (float(y[512*i+j])!=2.f || float(reference[512*i+j])!=2.f)
+                    throw std::runtime_error("CSR output");
+        }
+        return;
+    };
+    check();
+    opt.trusted_device_pointers=true;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    HK_CHECK(hipStreamBeginCapture(opt.stream,hipStreamCaptureModeThreadLocal));
+    run();
+    HK_CHECK(hipStreamEndCapture(opt.stream,&graph));
+    size_t nodes=0;
+    HK_CHECK(hipGraphGetNodes(graph,nullptr,&nodes));
+    if (nodes!=2) throw std::runtime_error("expected split and join");
+    HK_CHECK(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    for (int j=0;j<3;++j) {
+        HK_CHECK(hipMemsetAsync(o.ptr,0xff,o.n*sizeof(T),opt.stream));
+        HK_CHECK(hipGraphLaunch(exec,opt.stream));
+        test::finish();
+        check();
+    }
+    HK_CHECK(hipGraphExecDestroy(exec));
+    HK_CHECK(hipGraphDestroy(graph));
+    auto values=ws.read();
+    if (values.front()!=-17.f || values.back()!=-17.f || values[1+capacity-1]==-17.f)
+        throw std::runtime_error("workspace bounds");
+    opt.workspace={};
+    opt.num_kv_splits=0;
+    view<float> so{split.ptr,{2,2*h,512}},sl{logs.ptr,{2,2,h,1}};
+    HK_CHECK(hipMemsetAsync(o.ptr,0xff,o.n*sizeof(T),opt.stream));
+    launch_work_v32(a,b,out,ids,last,{wi.ptr,{3}},{work.ptr,{2,8}},so,sl,opt);
+    reduce_work_splits(so,sl,out,{red.ptr,{2}},{map.ptr,{1,2}},{map.ptr,{2}},opt);
+    test::finish();
+    check(false);
+    launch_work_v32(a,b,out,ids,last,{wi.ptr,{1}},{nullptr,{0,8}},so,sl,opt);
+    test::finish();
+    check(false);
+    vector<float> src(4*h*512,2.f);
+    std::fill(src.begin()+2*h*512,src.end(),6.f);
+    buffer<float> v(src),z(vector<float>(4*h,INFINITY));
+    reduce_work_splits({v.ptr,{2,2,h,512}},{z.ptr,{2,2*h}},out,
+                       {red.ptr,{2}},{map.ptr,{1,2}},{map.ptr,{2}},opt);
+    test::finish();
+    for (auto x:o.read()) if (float(x)!=4.f) throw std::runtime_error("infinite partial output");
+    for (float x:l.read()) if (x!=INFINITY) throw std::runtime_error("infinite partial LSE");
+    std::cout<<"PASS folded MTP, empty worker grid and infinite LSE\n";
+    HK_CHECK(hipStreamDestroy(opt.stream));
+    for (auto& device:hk_mla::detail::split_pool) for (auto& slot:device)
+        if (slot.mem) throw std::runtime_error("unexpected internal allocation");
+    std::cout<<"PASS external workspace slices=3 nodes="<<nodes<<" replay=3 pool_bytes=0\n";
+    return;
+}
+
+#ifdef KITTENS_GFX938
+// A uniform cache gives a closed-form reference for both value slices.
+void v40() {
+    using F=kittens::fp8e4m3;
+    constexpr int h=32,n=32;
+    buffer<unsigned char> q(vector<unsigned char>(512*h,0));
+    buffer<bf16> qr(vector<bf16>(64*h,bf16(0.f))),kr(vector<bf16>(64*n,bf16(2.f))),out(h*512);
+    buffer<int> ptr(vector<int>{0,1}),idx(vector<int>{0,1}),len(vector<int>{16}),end(vector<int>{0,2});
+    buffer<int> work(vector<int>{0,0,0,1,0,1,16,0,0,1,0,1,1,2,0,0});
+    buffer<float> sink(vector<float>(h,logf(float(n)))),lse(h),v(2*h*512),l(2*h);
+    auto opt=defaults_v40();
+    opt.lse={lse.ptr,{h,1}};
+    opt.num_kv_splits=2;
+    buffer<float> ws(split_workspace_floats(1,h,2));
+    opt.workspace={ws.ptr,{int(split_workspace_floats(1,h,2))}};
+    view<int> ids{idx.ptr,{2}},last{len.ptr,{1}},two{end.ptr,{2}},one{ptr.ptr,{2}};
+    view<bf16> y{out.ptr,{1,h,512}},a{qr.ptr,{1,h,64}},b{kr.ptr,{2,16,64}};
+    view<F> x{reinterpret_cast<F*>(q.ptr),{1,h,512}};
+    view<float> s{sink.ptr,{h}};
+    auto check=[&]() {
+        test::finish();
+        auto z=out.read();
+        for (int i=0;i<h*512;++i)
+            if (float(z[i])!=(i%512>=448 ? 1.f : i%512<32 ? 0.f : 0.5f))
+                throw std::runtime_error("incorrect v4.0 value or sink");
+        for (float u:lse.read()) if (!(fabsf(u-logf(2*n))<2e-6f))
+            throw std::runtime_error("incorrect v4.0 LSE");
+        HK_CHECK(hipMemset(out.ptr,255,sizeof(bf16)*h*512));
+        HK_CHECK(hipMemset(lse.ptr,255,sizeof(float)*h));
+    };
+    for (int pad:{0,127,255}) {
+        vector<unsigned char> raw(n*512,static_cast<unsigned char>(pad));
+        for (int i=0;i<n;++i) {
+            auto row=raw.data()+i*512;
+            std::fill_n(row,448,0x38);
+            std::fill_n(row+448,14,127);
+            row[448]=0;
+        }
+        buffer<unsigned char> data(raw);
+        view<F> k{reinterpret_cast<F*>(data.ptr),{2,16,1,512}};
+        launch_paged_csr_v40(x,a,k,b,y,one,two,ids,last,1,-1,s,opt);
+        check();
+        auto direct=opt;
+        direct.workspace={};
+        direct.num_kv_splits=0;
+        view<float> pv{v.ptr,{2,h,512}},pl{l.ptr,{2,h}};
+        launch_work_v40(x,a,k,b,y,ids,last,two,{work.ptr,{2,8}},pv,pl,s,direct);
+        reduce_work_splits(pv,pl,y,two,one,ids,direct);
+        check();
+    }
+    std::cout<<"PASS v4.0 full value, scale zero, ignored padding and split sink\n";
+    return;
+}
+#endif
+
 void extremes() {
     vector<bf16> q(576,bf16(0.f)),kv(2*576,bf16(0.f));
     q[512]=bf16(1024.f);
@@ -133,6 +292,8 @@ void extremes() {
 } // namespace
 
 int main() {
+    external<bf16>();
+    external<half>();
     capacity<bf16>(4096,1);
     capacity<half>(6,4);
     extremes();
@@ -142,6 +303,7 @@ int main() {
     check<half>(13,19,0);
     check<half>(3,71,17);
 #ifdef KITTENS_GFX938
+    v40();
     compressed();
 #endif
     std::cout<<"PASS MLA\n";

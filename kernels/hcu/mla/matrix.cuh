@@ -153,10 +153,13 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
     static_assert(M%16==0 && K%16==0 && (Waves==4 || Waves==1));
     constexpr int I=M/16,J=K/16,D=32/Waves;
     int w=__builtin_amdgcn_readfirstlane(threadIdx.x/64),l=laneid(),r=l%16,u=l/16;
+    // Do not keep the epilogue addresses in scalar registers across the tile loop.
+    asm volatile("" : "+v"(p.o), "+v"(p.lse), "+v"(p.part), "+v"(p.so));
     sequence seq;
     if (!seq.init<M>(p)) return;
     int first,end;
     seq.range<K>(p,first,end);
+    asm volatile("" : "+v"(p.active_tq), "+v"(p.tq), "+v"(p.fo), "+v"(p.io), "+v"(p.sv), "+v"(p.splits));
     panel<T,Waves,Native> query[I];
     accumulator o[I][D]{};
     float top[I],den[I]{},scale[I];
@@ -167,7 +170,7 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
         int row=seq.base+min(i*16+r,seq.count-1);
         query[i].load(p.q,row,p.fq,w,u);
         top[i]=-INFINITY;
-        scale[i]=p.scale*(p.sk ? *p.sk : 1.f)*(p.sq ? p.sq[(row%p.h)*p.iq] : 1.f);
+        scale[i]=p.scale*unit(p.sk)*(p.sq ? p.sq[(row%p.h)*p.iq] : 1.f);
         low[i]=seq.clip(seq.lo+row/p.h);
         high[i]=seq.clip(seq.hi+row/p.h);
     }
@@ -237,7 +240,7 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
             for (int j=0;j<J;++j)
 #pragma unroll
                 for (int s=0;s<4;++s) {
-                    float a=exp2_fast((z[j][i][s]-safe)*1.4426950408889634f);
+                    float a=weight(z[j][i][s],safe);
                     sum+=a;
                     prob[j][i].slot(s)=base_types::convertor<T,float>::convert(a);
                 }
@@ -271,7 +274,7 @@ __global__ __launch_bounds__(Waves*64,1) void matrix_forward(args p) {
     }
 #pragma unroll
     for (int i=0;i<I;++i) {
-        float mul=den[i] ? (p.sv ? *p.sv : 1.f)/den[i] : 0.f;
+        float mul=den[i] ? unit(p.sv)/den[i] : 0.f;
         float z=den[i] ? top[i]+logf(den[i]) : -INFINITY;
 #pragma unroll
         for (int d=0;d<D;++d) {
