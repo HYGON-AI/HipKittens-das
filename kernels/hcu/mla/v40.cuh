@@ -24,13 +24,17 @@ struct extra {
     const float* sink;
 };
 
-// The last 50 bytes of each record are not addressable payload. Keep the
-// final pair a volatile halfword even if the same record is reused later.
+// The last two exponents occupy just bytes 460 and 461. Keep this a
+// halfword load even on a fully aligned record. No payload follows it.
 __device__ inline unsigned exponents(const byte* record,int w) {
-    using u16 [[gnu::may_alias]]=unsigned short;
-    using u32 [[gnu::may_alias]]=unsigned;
-    if (w==3) return *reinterpret_cast<const volatile u16*>(record+460);
-    return *reinterpret_cast<const volatile u32*>(record+448+4*w);
+    if (w==3) {
+        unsigned short last;
+        __builtin_memcpy(&last,__builtin_assume_aligned(record+460,2),2);
+        return last;
+    }
+    unsigned bits;
+    __builtin_memcpy(&bits,__builtin_assume_aligned(record+448+4*w,4),4);
+    return bits;
 }
 
 __device__ inline float exponent(unsigned b) {
@@ -72,41 +76,55 @@ __device__ inline float normalize(float top,float sum,float sink,float& lse) {
 }
 
 struct panel {
-    duplet data[4],upper[4];
+    duplet data[4];
+    packet rope[4];
     unsigned scales,valid;
+
+    // On wave 3 use lanes 0..31 for NoPE and 32..63 for RoPE. This
+    // keeps all 16 exponent source lanes active during the NoPE shuffle.
+    __device__ static int token(int w,unsigned l) { return w==3 ? (l/8)%4 : l/16; }
 
     __device__ void fetch(const args& p,extra x,int rows,int w,int l) {
         valid=unsigned(__ballot(rows>=0));
         auto k=static_cast<const byte*>(p.kv);
-        scales=rows<0 ? 0 : exponents(k+size_t(rows)*512,w);
+        int row[4];
 #pragma unroll
-        for (int i=0;i<4;++i) {
-            int row=int(__builtin_amdgcn_ds_bpermute(4*(4*i+l/16),rows));
-            data[i]={};
-            upper[i]={};
-            if (row>=0) {
-                if (w==3 && (l&8)) {
-                    packet v=decode::wide(x.kr+size_t(row)*64+8*(l%8));
-                    __builtin_memcpy(&data[i],&v,8);
-                    __builtin_memcpy(&upper[i],reinterpret_cast<const byte*>(&v)+8,8);
-                } else data[i]=raw(k+size_t(row)*512+128*w+8*(l%16));
+        for (int i=0;i<4;++i)
+            row[i]=int(__builtin_amdgcn_ds_bpermute(4*(4*i+token(w,l)),rows));
+        scales=l<16 && rows>=0 ? exponents(k+size_t(rows)*512,w) : 0;
+        if (w==3 && l>=32) {
+#pragma unroll
+            for (int i=0;i<4;++i) {
+                rope[i]=row[i]<0 ? packet{} : decode::wide(x.kr+size_t(row[i])*64+8*(l%8));
             }
+        } else {
+            int col=w*128+8*(w==3 ? l%8 : l%16);
+#pragma unroll
+            for (int i=0;i<4;++i)
+                data[i]=row[i]<0 ? duplet{} : raw(k+size_t(row[i])*512+col);
         }
         return;
     }
 
     __device__ void stage(packet* sm,int w,int l) const {
         asm volatile("" : "+v"(l));
-        int g=l/4%4;
+        unsigned lane=l;
+        int r=token(w,lane);
+        int g=w==3 ? 2*(lane/32)+(lane/4)%2 : (lane/4)%4;
+        int base=swizzle(r,lane%4)^(g&1);
+        packet* dest=sm+256*w+64*g;
+        if (w==3 && l>=32) {
 #pragma unroll
-        for (int i=0;i<4;++i) {
-            int t=4*i+l/16;
-            unsigned s=__builtin_amdgcn_ds_bpermute(4*t,scales);
-            packet v;
-            if (w==3 && g>=2)
-                v=std::bit_cast<packet>(__builtin_shufflevector(data[i],upper[i],0,1,2,3));
-            else v=expand(data[i],(s>>(8*g))&255);
-            sm[256*w+64*g+(swizzle(t,l%4)^(g&1))]=v;
+            for (int i=0;i<4;++i)
+                dest[base^swizzle(4*i,0)]=rope[i];
+        } else {
+            unsigned s[4];
+#pragma unroll
+            for (int i=0;i<4;++i)
+                s[i]=__builtin_amdgcn_ds_bpermute(4*(4*i+r),scales);
+#pragma unroll
+            for (int i=0;i<4;++i)
+                dest[base^swizzle(4*i,0)]=expand(data[i],(s[i]>>(8*g))&255);
         }
         return;
     }
@@ -121,20 +139,24 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
     int last=n>start ? 1+(n-start-1)/16 : 0;
     __shared__ packet pages[Double ? 2 : 1][1024];
     __shared__ F4 partial[I][I==2 ? 3 : 4][64];
-    __shared__ float published[I][64];
     auto index=[&](int i) { return i^(w&(I-1)); };
     int low[I],high[I];
     packet q[I][4];
     accumulator o[I][8]{};
     float top[I],den[I]{};
     panel next;
+    // Keep page IDs raw until consumption. The next lookup can stay
+    // outstanding while the current panel issues its payload loads.
     auto get=[&](int step) {
-        if (step>=last) return -1;
-        int token=step*16+r;
-        return token<n-start ? int(seq.address(p,start+token)) : -1;
+        if (l>=16 || step>=last || step*16+l>=n-start) return -1;
+        return seq.table[(start+step*16+l)>>p.shift];
+    };
+    auto locate=[&](int id,int step) {
+        if (unsigned(id)>=unsigned(p.pages)) return -1;
+        return (id<<p.shift)|((start+step*16+l)&(p.page-1));
     };
     int current=get(0),look=get(1);
-    if (last) next.fetch(p,x,current,w,l);
+    if (last) next.fetch(p,x,locate(current,0),w,l);
 #pragma unroll
     for (int i=0;i<I;++i) {
         top[i]=-INFINITY;
@@ -158,8 +180,9 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
         unsigned mask=next.valid;
         if constexpr (!Double) next.stage(sm,w,l);
         __syncthreads();
-        if (step+1<last) next.fetch(p,x,look,w,l);
+        int row=locate(look,step+1);
         look=get(step+2);
+        if (step+1<last) next.fetch(p,x,row,w,l);
         arch::schedule_boundary();
         F4 dots[I];
 #pragma unroll
@@ -194,8 +217,7 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
             }
             pr[0]=decode::probabilities<bf16>(v,mask,p.scale,top[0],den[0],mul[0]);
             if constexpr (I==2) {
-                s[0][l]=F4{__uint_as_float(pr[0][0]),__uint_as_float(pr[0][1]),mul[0],den[0]};
-                published[index(0)][l]=top[0];
+                s[0][l]=F4{__uint_as_float(pr[0][0]),__uint_as_float(pr[0][1]),mul[0],0.f};
             }
         }
         if constexpr (I==2) {
@@ -205,8 +227,6 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
                 auto x=partial[index(i)][0][l];
                 pr[i]=duplet{__float_as_uint(x[0]),__float_as_uint(x[1])};
                 mul[i]=x[2];
-                den[i]=x[3];
-                top[i]=published[index(i)][l];
             }
         }
 #pragma unroll
@@ -234,6 +254,18 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
         if constexpr (!Double) __syncthreads();
     }
     arch::schedule_boundary();
+    if constexpr (I==2) {
+        // Waves 0 and 1 own the running statistics. The probability
+        // broadcast uses slot 0, leaving slot 1 free for the final state.
+        if (w<2) partial[w][1][l]=F4{top[0],den[0],0.f,0.f};
+        __syncthreads();
+#pragma unroll
+        for (int i=0;i<I;++i) {
+            auto stats=partial[index(i)][1][l];
+            top[i]=stats[0];
+            den[i]=stats[1];
+        }
+    }
 #pragma unroll
     for (int i=0;i<I;++i) {
         float sum=den[i]+arch::from_lane(den[i],l^16);
@@ -245,9 +277,16 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
             int row=seq.base+h;
             float z;
             float inv=normalize(top[i],sum,x.sink ? x.sink[row%p.h] : -INFINITY,z);
+            size_t nrows=size_t(p.active_tq)*p.h;
+            size_t pos=blockIdx.y*nrows+row;
+            float* dst=nullptr;
+            if constexpr (Work) {
+                if (partial_out) dst=partial_out+size_t(h)*512;
+            } else if (p.splits>1) dst=p.part+nrows*p.splits+pos*512;
             if (!w && lane<16) {
                 if (Work && partial_lse) partial_lse[h]=z;
-                else if (Work && p.lse) p.lse[lse_index(p,row)]=z;
+                else if (!Work && p.splits>1) p.part[pos]=z;
+                else if (p.lse) p.lse[lse_index(p,row)]=z;
             }
 #pragma unroll
             for (int d=0;d<4;++d)
@@ -256,17 +295,13 @@ __device__ __forceinline__ void tile(const args& p,extra x,const sequence& seq,i
                     int col=128*w+32*d+2*(4*(lane/16)+s);
                     float a=o[i][2*d].tiles[0][0].slot(s)*inv;
                     float bval=o[i][2*d+1].tiles[0][0].slot(s)*inv;
-                    if constexpr (Work) {
-                        if (partial_out) {
-                            float2 xy{a,bval};
-                            __builtin_memcpy(partial_out+size_t(h)*512+col,&xy,8);
-                        } else {
-                            store(p,row,col,a);
-                            store(p,row,col+1,bval);
-                        }
+                    if (dst) {
+                        float2 xy{a,bval};
+                        __builtin_memcpy(dst+col,&xy,8);
                     } else {
-                        finish(p,row,col,a,z);
-                        finish(p,row,col+1,bval,z);
+                        unsigned xy=decode::pack<bf16>(a,bval);
+                        auto base=static_cast<byte*>(__builtin_assume_aligned(p.o,16));
+                        __builtin_memcpy(base+size_t(row)*1024+2*col,&xy,4);
                     }
                 }
         }
@@ -284,8 +319,7 @@ __device__ inline void vector8(const void* src,const bf16* rope,size_t row,F4& a
         b=read4(rope,off+4,0);
     } else {
         auto k=static_cast<const byte*>(src)+row*512;
-        auto bytes=static_cast<const volatile byte*>(k);
-        float scale=exponent(bytes[448+l/4]);
+        float scale=exponent(k[448+l/4]);
         a=read4(k,l*8,2)*scale;
         b=read4(k,l*8+4,2)*scale;
     }
@@ -440,29 +474,35 @@ inline void csr(inputs in,index idx,options opt) {
     int cu;
     args p=in.setup(idx,opt,x,cu);
     int hint=idx.max_k<0 ? int(std::min<int64_t>(INT_MAX,int64_t(p.tk)*p.page/p.b)) : p.nk;
-    // Use the finer grid while it fits in two CU rounds. On larger
-    // batches the second head group amortizes the same decoded KV panel.
-    int m=in.tiled(p) ? 16 : 1;
-    if (m==16 && int64_t(p.h)*p.nq>=32 && blocks(p,16)>2*cu) m=32;
-    int n=blocks(p,m);
     auto ws=opt.workspace.get();
     hipStreamCaptureStatus status{};
     if (!ws.rank) HK_CHECK(hipStreamIsCapturing(opt.stream,&status));
+    // Packed grids include one search slot per batch. Estimate useful
+    // CTAs from query capacity instead of counting the empty slots.
+    auto tiles=[&](int height) {
+        return p.nq==1 ? blocks(p,height) : 1+(p.active_tq*p.h-1)/height;
+    };
+    int available=ws.rank ? int(std::min<size_t>(64,ws.bytes/slice_bytes(p))) : bounded_splits(p,64);
+    int limit=std::clamp(opt.num_kv_splits ? opt.num_kv_splits : hint/64,1,64);
+    if (status!=hipStreamCaptureStatusNone) limit=1;
+    limit=std::max(1,std::min(limit,available));
+    int m=in.tiled(p) ? 16 : 1;
+    if (m==16 && int64_t(p.h)*p.nq>=32 && int64_t(tiles(32))*limit>=cu) m=32;
+    int n=blocks(p,m);
     std::optional<split_lease> lease;
     if (status==hipStreamCaptureStatusNone) {
-        int target=1+(2*cu-1)/n;
-        int count=opt.num_kv_splits ? opt.num_kv_splits :
-                  std::min({target,hint/64,int(std::sqrt(double(hint)/4.0))});
+        int jobs=tiles(m);
+        // Fill whole CU rounds. Prefer a second round for longer scans
+        // when the cost of the ordered join is small relative to the scan.
+        int rounds=hint>=1024 || jobs>cu/2 ? 2 : 1;
+        int target=rounds*cu/jobs;
+        int balance=int(std::sqrt(double(hint)/2.0));
+        int count=opt.num_kv_splits ? limit : std::min({target,limit,balance});
         p.splits=std::clamp(count,1,64);
-        if (ws.rank) {
-            p.splits=std::max(1,std::min(p.splits,int(ws.bytes/slice_bytes(p))));
-            p.part=static_cast<float*>(ws.ptr);
-        } else {
-            p.splits=bounded_splits(p,p.splits);
-            if (p.splits>1) {
-                lease.emplace(opt.stream,slice_bytes(p)*p.splits);
-                p.part=lease->data();
-            }
+        if (ws.rank) p.part=static_cast<float*>(ws.ptr);
+        else if (p.splits>1) {
+            lease.emplace(opt.stream,slice_bytes(p)*p.splits);
+            p.part=lease->data();
         }
     }
     dim3 grid(n,p.splits);
@@ -505,6 +545,8 @@ inline void work(inputs in,index idx,view<int> indptr,view<int> info,
                                                          static_cast<int*>(items.ptr),count,dst);
         return;
     };
+    // With workers already split by the caller, use two head tiles per
+    // CTA once the 16-head grid exceeds one CU round.
     if (!in.tiled(p)) launch.template operator()<0>();
     else if (p.h>=32 && int64_t(ptr.d[0]-1)*(1+(p.h-1)/16)>cu) launch.template operator()<2>();
     else launch.template operator()<1>();
