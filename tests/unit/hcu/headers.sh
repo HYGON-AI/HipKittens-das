@@ -11,7 +11,7 @@ for file in include/kittens.cuh $(find include/hcu -name '*.cuh' ! -path "*/arch
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS $file"
 done
-for header in train/{common,workspace,activation,loss,matrix,kernel} moe/{common,grouped,routing,reorder,kernel} mla/{common,workspace,stream,matrix,decode,work,kernel} gemm/int8fp32/{common,tile,quant} ops_bwd/common ops_bwd/workspace rotary/backward softmax/backward layernorm/backward attn/bwd_core attn/backward ops_bwd/kernel ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/varlen attn/long attn/kernel attn/paged attn/decode gemm/epilogue/{apply,tile,kernel}; do
+for header in bridge/{tensor,mla,moe,train,aiter} train/{common,workspace,activation,loss,matrix,kernel} moe/{common,grouped,routing,reorder,kernel} mla/{common,workspace,stream,matrix,decode,work,kernel} gemm/int8fp32/{common,tile,quant} ops_bwd/common ops_bwd/workspace rotary/backward softmax/backward layernorm/backward attn/bwd_core attn/backward ops_bwd/kernel ops/tensor ops/rows rotary/kernel softmax/kernel layernorm/kernel attn/varlen attn/long attn/kernel attn/paged attn/decode gemm/epilogue/{apply,tile,kernel}; do
     echo "#include \"kernels/hcu/$header.cuh\"" > "$out/one.cpp"
     "$HIPCXX" "$@" -c "$out/one.cpp" -o "$out/one.o"
     echo "PASS independent $header"
@@ -42,7 +42,7 @@ for dtype in "${types[@]}"; do
 done
 "$HIPCXX" "$@" -DFP16_FIRST -c tests/unit/hcu/headers.cpp -o "$out/reverse.o"
 echo "PASS both GEMM include orders"
-tags=(BAD_TRAIN_MIX BAD_TRAIN_INDEX BAD_TRAIN_GLU BAD_MOE_MIX BAD_MOE_SCORE BAD_MOE_OUT BAD_MLA_CSR BAD_MLA_WORK BAD_MLA_MIX BAD_MLA_TYPE BAD_SCALED_INT32 BAD_RAW_FLOAT BAD_BYTE_ROW BAD_BYTE_COL BAD_BYTE_SIGN BAD_BYTE_ACC BAD_BYTE_NATIVE BAD_ATTN_BWD_MIX BAD_ATTN_BWD_LSE BAD_ATTN_BWD_KV BAD_BWD_TYPE BAD_BWD_MIX BAD_BWD_BOOL BAD_EPILOGUE_TYPE BAD_EPILOGUE_MIX BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
+tags=(BAD_BRIDGE_LABEL BAD_TRAIN_MIX BAD_TRAIN_INDEX BAD_TRAIN_GLU BAD_MOE_MIX BAD_MOE_SCORE BAD_MOE_OUT BAD_MLA_CSR BAD_MLA_WORK BAD_MLA_MIX BAD_MLA_TYPE BAD_SCALED_INT32 BAD_RAW_FLOAT BAD_BYTE_ROW BAD_BYTE_COL BAD_BYTE_SIGN BAD_BYTE_ACC BAD_BYTE_NATIVE BAD_ATTN_BWD_MIX BAD_ATTN_BWD_LSE BAD_ATTN_BWD_KV BAD_BWD_TYPE BAD_BWD_MIX BAD_BWD_BOOL BAD_EPILOGUE_TYPE BAD_EPILOGUE_MIX BAD_MASK_LAYOUT BAD_MASK_TYPE BAD_MASK_LENGTH BAD_MASK_CONST
       BAD_TYPE BAD_LAYOUT BAD_HALF_LAYOUT BAD_HALF_ACC BAD_MIXED_MMA
       BAD_FLOAT_MMA BAD_TRANSPOSE BAD_SLICE
       BAD_AB_LAYOUT BAD_AB_K BAD_ABt_LAYOUT BAD_ABt_K BAD_AtB_LAYOUT BAD_AtB_K BAD_AtBt_LAYOUT BAD_AtBt_K
@@ -64,7 +64,7 @@ for tag in "${tags[@]}"; do
     fi
     case "$tag" in
         BAD_TRAIN_HEADER) expected="OCP FP8 training requires KITTENS_GFX938" ;;
-        BAD_TRAIN_*) expected="no matching function for call" ;;
+        BAD_BRIDGE_LABEL|BAD_TRAIN_*) expected="no matching function for call" ;;
         BAD_MOE_HEADER) expected="OCP FP8 MoE requires KITTENS_GFX938" ;;
         BAD_MOE_*) expected="no matching function for call" ;;
         BAD_MLA_V40) expected="MLA v4.0 requires KITTENS_GFX938" ;;

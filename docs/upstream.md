@@ -60,3 +60,7 @@ v3.2 的 [CSR 与持久化入口](../kernels/hcu/mla/work.cuh) 对照 ROCm/aiter
 ## 训练闭环
 
 [矩阵乘](../kernels/hcu/train/matrix.cuh)、[双视图量化](../kernels/hcu/train/fp8.cuh)、[门控](../kernels/hcu/train/activation.cuh) 与[交叉熵](../kernels/hcu/train/loss.cuh) 使用本工程的 Wave64 指令封装及布局。该模块由本工程独立实现。事件槽的所有权协议沿用 MLA 的设计，训练模块独立分配，争用时回退单核。[可微接口](../kernels/hcu/train/training.py) 组合本仓算子，[验证程序](../kernels/hcu/train/test.py) 使用 PyTorch 作为数值参考。范围限于一阶导数和单卡训练。
+
+## 外部张量接入
+
+[桥接头](../kernels/hcu/bridge/aiter.cuh) 由本工程实现，按调用方类型的公开方法提取设备指针和视图，复用本仓 MLA、MoE 和训练实现。外部枚举映射、流的获取与 JIT 注册留在调用方。桥接层不包含外部算子或框架头文件，也不要求外部结构体与本仓视图具有相同的二进制布局。[独立样例](../kernels/hcu/bridge/standalone.cpp) 用自定义类型验证这一约定，架构与编译器选项见[构建说明](../README.md)。

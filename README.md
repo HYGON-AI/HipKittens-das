@@ -39,7 +39,29 @@ make -j4 headers unit standalone
 "build/$HCU_ARCH/gemm"
 "build/$HCU_ARCH/gemm_fp16"
 "build/$HCU_ARCH/ops"
+"build/$HCU_ARCH/bridge"
 ```
+
+## 用 HIP_KITTENS_DAS_DIR 从外部工程调用
+
+将环境变量 `HIP_KITTENS_DAS_DIR` 指向本仓检出根目录。外部翻译单元包含 [kernels/hcu/bridge/aiter.cuh](kernels/hcu/bridge/aiter.cuh)，也可以按需包含 [MLA](kernels/hcu/bridge/mla.cuh)、[MoE](kernels/hcu/bridge/moe.cuh) 或[训练](kernels/hcu/bridge/train.cuh) 入口。以下示例在外部工程编译调用方自己的 `adapter.cpp`，构建本仓的 `bridge` 示例仍只需 `make standalone`。
+
+```bash
+: "${HIP_KITTENS_DAS_DIR:?}" "${HCU_ARCH:?}"
+case "$HCU_ARCH" in gfx936|gfx938) ;; *) exit 2 ;; esac
+hipcc -x hip -std=c++20 -O3 -Wall -Wextra -fPIC -c adapter.cpp \
+  --offload-arch="$HCU_ARCH" -DKITTENS_HCU -D"KITTENS_${HCU_ARCH^^}" \
+  -I"$HIP_KITTENS_DAS_DIR/include" -I"$HIP_KITTENS_DAS_DIR" \
+  -fno-gpu-flush-denormals-to-zero -o adapter.o
+```
+
+外部包装器定义类型映射，再用 `hk_bridge::tensor(x, map)` 借用张量。见[可独立运行的类型映射、流与交叉熵示例](kernels/hcu/bridge/standalone.cpp)。[描述符](kernels/hcu/bridge/tensor.cuh) 读取 `data_ptr()`、`size(i)`、`stride(i)`、`dim()`、`numel()`、`is_contiguous()`、`device_id` 和 `dtype()`。映射器按外部枚举名字返回 `hk_bridge::dtype`，未知类型须拒绝。只有一个 FP8 枚举时由调用方另行指定 OCP E4M3FN 或 E5M2 编码，不接受 FNUZ。默认构造的描述符表示省略可选参数。张量形状与步长按元素计，通常要求连续，交叉熵允许行跨距。描述符不持有内存，重用时形状、步长和地址须稳定，底层存储须活到流执行完毕。
+
+- `hk_bridge::context{stream, false}` 使用传入的 HIP 流，默认检查分配范围和设备归属。只有已经核验真实分配范围及设备的托管张量才可开启 `trusted_device_pointers`，仍检查形状、对齐、别名和流归属。包装器负责把框架当前流传入并在退出时恢复框架线程局部状态。跨卡调用结束后恢复原设备。
+- `hk_bridge::attention` 的 `v32<T>()` 使用 CSR 页表。传 `work_indptr` 和 `work_info` 切换至持久化调度，分片缓冲直接交给 `reduce_work_splits<T>`。默认 LSE 为 token 优先。CSR 捕获多分片图时传入 `workspace` 和 `num_kv_splits`。仅 `gfx938` 提供 `v32_fp8<Q,K,O>()` 和 `v40()`，后者另传两个 RoPE 缓冲与可选 `sink`。
+- `topk`、`permute`、`grouped_gemm`、`unpermute` 保持 MoE 的稳定重排和分组缩放契约。`cross_entropy` 和 `cross_entropy_backward` 接受显式标签类型。`gfx938` 还提供 `quantize_transpose_fp8`。
+
+使用 `torch_exclude=True` 时，外部 JIT 负责引入运行时自己的张量与流定义。核对生成的最终编译命令，保留 `-fno-gpu-flush-denormals-to-zero` 以保存极小的非零梯度、路由权重和解量化值。DTK 26.04.1 与 26.10 的 `hipcc` 不接受 `-mllvm -amdgpu-coerce-illegal-types=1`，该选项仅用于支持它的 `aicc`。用 `aicc` 编译本桥接单元时添加 `--gpu-max-threads-per-block=512`，显式声明的 1024 线程直方图核保留原上限。DTK 26.10 的 `gfx936` 目标另加 `-mcode-object-version=5 -fno-slp-vectorize`。这些标志只作用于桥接翻译单元，切换编译器后重新核查资源和精度。
 
 ## Python 调用
 

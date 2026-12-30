@@ -79,9 +79,16 @@ $(OUT)/tk_fp8.so: $(FP8)/binding.cpp $(FP8_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 endif
 .PHONY: all headers unit standalone python check upstream upstream-fp16
 all: headers unit standalone
+BRIDGE := kernels/hcu/bridge
+BRIDGE_HEADERS := $(wildcard $(BRIDGE)/*.cuh)
+standalone: $(OUT)/bridge
+$(OUT)/bridge: $(BRIDGE)/standalone.cpp $(BRIDGE_HEADERS) $(TRAIN_HEADERS) $(MOE_HEADERS) $(MLA_HEADERS) $(CONFIG) $(HEADERS)
+	$(HIPCXX) $(FLAGS) -MMD -MF $@.d $< -o $@
+-include $(OUT)/bridge.d
+
 headers: $(OUT)/headers.o
 	HIPCXX=$(HIPCXX) bash tests/unit/hcu/headers.sh $(OUT) $(FLAGS)
-$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(TRAIN_HEADERS) $(MOE_HEADERS) $(MLA_HEADERS) $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
+$(OUT)/headers.o: tests/unit/hcu/headers.cpp $(BRIDGE_HEADERS) $(TRAIN_HEADERS) $(MOE_HEADERS) $(MLA_HEADERS) $(INT8_HEADERS) $(BWD_HEADERS) $(EPI_HEADERS) $(FP8_HEADERS) $(OPS_HEADERS) $(CONFIG) $(HEADERS) $(GEMM_HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -c $< -o $@
 unit: $(OUT)/wave
 standalone: $(OUT)/gemm $(OUT)/gemm_fp16 $(OUT)/ops
@@ -99,6 +106,7 @@ $(OUT)/tk_ops.so: $(OPS)/binding.cpp $(OPS_HEADERS) $(CONFIG) $(PYCONFIG) $(HEAD
 $(OUT)/tk_kernel.so: $(KERNEL)/binding.cpp $(GEMM_HEADERS) $(CONFIG) $(PYCONFIG) $(HEADERS)
 	$(HIPCXX) $(FLAGS) -MMD -MF $@.d -shared -fPIC $$($(PYTHON) -m pybind11 --includes | sed 's/-I/-isystem /g') $< -o $@
 check: all python
+	$(OUT)/bridge
 	$(OUT)/train
 	PYTHONPATH=$(abspath $(OUT)) $(PYTHON) $(TRAIN)/test.py
 	$(OUT)/moe

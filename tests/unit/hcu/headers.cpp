@@ -2,6 +2,14 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "kittens.cuh"
+#include "kernels/hcu/bridge/aiter.cuh"
+static_assert(!hk_bridge::tensor_like<int>);
+static_assert(requires(hk_bridge::attention a) { a.v32<kittens::bf16>(); });
+#ifdef BAD_BRIDGE_LABEL
+void invalid_bridge(hk_bridge::tensor t) {
+    hk_bridge::cross_entropy<float,float>({},t,t,t,t);
+}
+#endif
 #include "kernels/hcu/train/kernel.cuh"
 #if defined(KITTENS_GFX938) || defined(BAD_TRAIN_HEADER)
 #include "kernels/hcu/train/fp8.cuh"
